@@ -13,6 +13,8 @@ Ngoài chat và duyệt quyền, ClaudeMon còn có (chi tiết ở mục [Tính
 - **Thói quen**: câu hay hỏi lại, việc hay làm tay. **Nút nhanh** trên ô nhắn tin.
 - Lệnh terminal (`!lệnh`), bảng MCP server, xem CSV dạng bảng, sửa và góp ý sprite sheet / GIF, đọc Crashlytics.
 
+Thay đổi qua từng bản: [CHANGELOG.md](CHANGELOG.md).
+
 ## Install bằng AI
 
 Mở Claude Code (hoặc AI agent khác chạy được lệnh trên máy) ở một thư mục bất kỳ trên PC, dán prompt sau:
@@ -150,6 +152,7 @@ lần cũng được. Nó làm:
 
 **Cập nhật**
 
+- Xem [CHANGELOG.md](CHANGELOG.md) trước, nhất là mục *Cần biết khi cập nhật*.
 - Bản mới từ kho gốc: `git pull upstream main`, `git push`, rồi chạy lại `install.cmd`. `machines.json` trùng
   dòng sửa thì giữ bản của bạn.
 - `machines.json` cũ vẫn dùng được: thiếu `assistant`, `worklog`, `wakeup.codex` thì các phần đó tắt. Muốn dùng thì chép mục
