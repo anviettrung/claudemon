@@ -59,7 +59,9 @@ function fileRef(raw: string, cwd?: string): FileRef {
       ? 'video'
       : ['html', 'htm'].includes(ext)
         ? 'html'
-        : 'other';
+        : ['csv', 'tsv'].includes(ext)
+          ? 'csv'
+          : 'other';
   return { name, path, url: `/api/file/${token}/${encodeURIComponent(name)}`, kind, exists: existsSync(path) };
 }
 
@@ -80,13 +82,13 @@ function resultText(content: unknown): string {
 
 // cwd: thư mục làm việc của session, để đổi đường dẫn tương đối trong SendUserFile thành tuyệt đối.
 export function toBlocks(content: unknown, cwd?: string): Block[] {
-  if (typeof content === 'string') return content.trim() ? [{ type: 'text', text: content }] : [];
+  if (typeof content === 'string') return content.trim() ? textBlocks(content) : [];
   if (!Array.isArray(content)) return [];
   const blocks: Block[] = [];
   for (const c of content as any[]) {
     switch (c?.type) {
       case 'text':
-        if (c.text?.trim()) blocks.push({ type: 'text', text: c.text });
+        if (c.text?.trim()) blocks.push(...textBlocks(c.text));
         break;
       case 'thinking':
         if (c.thinking?.trim()) blocks.push({ type: 'thinking', text: c.thinking });
@@ -117,6 +119,51 @@ export function toBlocks(content: unknown, cwd?: string): Block[] {
     }
   }
   return blocks;
+}
+
+// ---------- Lệnh terminal ("!lệnh") ----------
+// Claude Code (CLI) và ClaudeMon ghi lệnh terminal người dùng tự chạy vào tin người dùng bằng thẻ
+// <bash-input>lệnh</bash-input> rồi <bash-stdout>…</bash-stdout><bash-stderr>…</bash-stderr>.
+// CLI ghi lệnh và kết quả thành hai tin riêng; ClaudeMon ghi chung một khối văn bản.
+
+const SHELL_TAG = /<bash-input>([\s\S]*?)<\/bash-input>|<bash-stdout>([\s\S]*?)<\/bash-stdout>\s*(?:<bash-stderr>([\s\S]*?)<\/bash-stderr>)?/g;
+
+function textBlocks(text: string): Block[] {
+  if (!text.includes('<bash-')) return [{ type: 'text', text }];
+  const out: Block[] = [];
+  let last = 0;
+  for (const m of text.matchAll(SHELL_TAG)) {
+    const before = text.slice(last, m.index).trim();
+    if (before) out.push({ type: 'text', text: before });
+    last = m.index + m[0].length;
+    if (m[1] !== undefined) out.push({ type: 'shell', command: m[1] });
+    else {
+      const output = [m[2], m[3]].filter((x) => x?.trim()).join('\n');
+      const prev = out.at(-1);
+      if (prev?.type === 'shell' && prev.output === undefined) prev.output = output;
+      else out.push({ type: 'shell', command: '', output });
+    }
+  }
+  const rest = text.slice(last).trim();
+  if (rest) out.push({ type: 'text', text: rest });
+  return out;
+}
+
+// Ghép tin chỉ có lệnh với tin chỉ có kết quả liền sau (cách CLI ghi) thành một.
+export function mergeShell(messages: ChatMessage[]): ChatMessage[] {
+  const out: ChatMessage[] = [];
+  const onlyShell = (m: ChatMessage) => m.role === 'user' && m.blocks.length > 0 && m.blocks.every((b) => b.type === 'shell');
+  for (const m of messages) {
+    const prev = out.at(-1);
+    const tail = prev && onlyShell(prev) ? prev.blocks.at(-1) : undefined;
+    if (tail?.type === 'shell' && tail.output === undefined && onlyShell(m) && m.blocks[0].type === 'shell' && !m.blocks[0].command) {
+      tail.output = m.blocks[0].output;
+      prev!.blocks.push(...m.blocks.slice(1));
+      continue;
+    }
+    out.push(m);
+  }
+  return out;
 }
 
 // message có dạng MessageParam / BetaMessage: { role, content }.

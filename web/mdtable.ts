@@ -1,7 +1,7 @@
 // Bảng markdown dễ đọc trên mọi cỡ màn.
 // - Màn rộng: bảng thường, có hàng tiêu đề, cột ngắn không gãy dòng, cột dài có bề rộng tối thiểu (cuộn ngang khi chật).
-// - Màn hẹp (điện thoại): bảng nhiều cột, chữ dài chuyển thành thẻ, mỗi dòng một thẻ; cột đầu làm tiêu đề,
-//   các cột còn lại xếp dọc kèm nhãn là tên cột. Nút ở góc chuyển qua lại giữa thẻ và bảng.
+// - Màn hẹp (điện thoại): mặc định vẫn là bảng (cuộn ngang). Bảng nhiều cột, chữ dài có nút ở góc chuyển sang thẻ,
+//   mỗi dòng một thẻ; cột đầu làm tiêu đề, các cột còn lại xếp dọc kèm nhãn là tên cột.
 // Chọn dạng nào là do CSS (container query trên .md-table) quyết định theo bề rộng thật của khung chat.
 
 const SHORT = 18; // cột có ô dài nhất ≤ SHORT ký tự: không gãy dòng
@@ -33,13 +33,13 @@ function enhance(table: HTMLTableElement) {
 
   const box = document.createElement('div');
   box.className = 'md-table';
-  // Đủ nhiều cột và đủ nhiều chữ thì trên màn hẹp mới đáng đổi sang thẻ; bảng số liệu ngắn vẫn để dạng bảng.
+  // Đủ nhiều cột và đủ nhiều chữ thì trên màn hẹp mới đáng có nút đổi sang thẻ; mặc định vẫn là bảng.
   if (cols >= 3 && total > 48) {
-    box.classList.add('wide', 'cards');
+    box.classList.add('wide');
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'md-table-toggle';
-    btn.textContent = 'Xem dạng bảng';
+    btn.textContent = 'Xem dạng thẻ';
     box.append(btn);
   }
   const scroll = document.createElement('div');

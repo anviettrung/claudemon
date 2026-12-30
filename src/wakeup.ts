@@ -11,7 +11,7 @@
 // Khác ai-wake-up: khi cửa sổ đã hết mà đang trong giờ nghỉ thì KHÔNG probe (probe chính là poke, sẽ mở cửa sổ).
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
-import type { UsageInfo, UsagePhase } from './protocol.ts';
+import type { Provider, UsageInfo, UsagePhase } from './protocol.ts';
 
 export interface WakeConfig {
   enabled?: boolean;
@@ -22,7 +22,7 @@ export interface WakeConfig {
   probeModel?: string;
 }
 
-interface Snapshot {
+export interface Snapshot {
   fetchedAt: number;
   fiveHour: number | null;
   resetsAt: number | null;
@@ -31,17 +31,20 @@ interface Snapshot {
   status: string | null;
 }
 
-interface Saved {
+export interface Saved {
   snap?: Snapshot;
   lastPoke?: { at: number; ok: boolean; why: string };
 }
 
-const BUFFER_MS = 20_000; // đợi thêm sau mốc reset cho chắc
-const RETRY_MS = 2 * 60_000; // probe lỗi thì thử lại sau 2 phút
+export const BUFFER_MS = 20_000; // đợi thêm sau mốc reset cho chắc
+export const RETRY_MS = 2 * 60_000; // probe lỗi thì thử lại sau 2 phút
 const TTL_WATCHED = 2 * 60_000; // có người đang xem: làm mới số mỗi 2 phút
 const TTL_IDLE = 5 * 60_000; // không ai xem: 5 phút như ai-wake-up
-const TICK_MS = 15_000;
+const TTL_RUNNING = 60_000; // có session đang chạy: mỗi phút, để tự dừng (src/autopause.ts) kịp lúc
+export const TICK_MS = 15_000;
 const DAY_MIN = 24 * 60;
+// Thứ tự thử khi probe; probeModel trong machines.json (nếu có) được thử trước danh sách này.
+const PROBE_MODELS = ['claude-haiku-4-5', 'claude-haiku-5-5', 'claude-sonnet-4-6'];
 
 // "10:30", "7", "5:30am" -> phút trong ngày; sai thì null.
 export function parseTimeOfDay(text?: string): number | null {
@@ -59,13 +62,13 @@ export function parseTimeOfDay(text?: string): number | null {
   return h * 60 + i;
 }
 
-const hhmm = (min: number) => `${String(Math.floor(min / 60)).padStart(2, '0')}:${String(min % 60).padStart(2, '0')}`;
+export const hhmm = (min: number) => `${String(Math.floor(min / 60)).padStart(2, '0')}:${String(min % 60).padStart(2, '0')}`;
 const minuteOf = (ms: number) => {
   const d = new Date(ms);
   return d.getHours() * 60 + d.getMinutes();
 };
 
-interface Schedule {
+export interface Schedule {
   resetAt: number;
   pokeAt: number;
   quietFrom: number;
@@ -94,7 +97,7 @@ export function nextAnchor(s: Schedule, ms: number): number {
   return d.getTime();
 }
 
-async function readJson(path: string): Promise<any> {
+export async function readJson(path: string): Promise<any> {
   try {
     return await Bun.file(path).json();
   } catch {
@@ -102,20 +105,21 @@ async function readJson(path: string): Promise<any> {
   }
 }
 
-export class ClaudeWaker {
-  private saved: Saved = {};
-  private sched: Schedule | null;
-  private busy: Promise<void> | null = null;
-  private backoffUntil = 0;
-  private lastError: string | undefined;
-  private account: { id?: string; email?: string } = {};
+// Phần chung của Claude và ChatGPT (src/wakeup-codex.ts): lịch, trạng thái cửa sổ, số liệu cho giao diện.
+export abstract class Waker {
+  protected saved: Saved = {};
+  protected sched: Schedule | null;
+  protected busy: Promise<void> | null = null;
+  protected backoffUntil = 0;
+  protected lastError: string | undefined;
+  protected account: { id?: string; email?: string } = {};
 
   constructor(
-    private cfg: WakeConfig,
-    private statePath: string,
-    private claudePath: string | undefined,
-    private watched: () => boolean,
-    private onChange: (u: UsageInfo) => void,
+    protected provider: Provider,
+    protected cfg: WakeConfig,
+    protected statePath: string,
+    protected watched: () => boolean,
+    protected running: () => boolean,
   ) {
     this.sched = resolveSchedule(cfg);
   }
@@ -124,16 +128,108 @@ export class ClaudeWaker {
     return this.cfg.enabled !== false;
   }
 
+  protected logSchedule() {
+    const s = this.sched;
+    console.log(
+      s
+        ? `[wakeup] ${this.provider}: reset ${hhmm(s.resetAt)} mỗi ngày, poke ${hhmm(s.pokeAt)}, nghỉ ${hhmm(s.quietFrom)}–${hhmm(s.pokeAt)}`
+        : `[wakeup] ${this.provider}: không có mốc neo, poke ngay khi reset`,
+    );
+  }
+
+  isActive() {
+    return this.active(Date.now());
+  }
+
+  protected active(now: number) {
+    const r = this.saved.snap?.resetsAt;
+    return !!r && now < r + BUFFER_MS;
+  }
+
+  // Hết hạn mức tuần thì poke cũng vô ích tới khi tuần lật.
+  protected weeklySpent(now: number) {
+    const s = this.saved.snap;
+    return !!s && (s.weekly ?? 0) >= 100 && !!s.weeklyResetsAt && s.weeklyResetsAt > now;
+  }
+
+  // Số đang giữ đã cũ, cần đọc lại.
+  protected stale(now: number) {
+    const s = this.saved.snap;
+    return !s || now - s.fetchedAt >= (this.running() ? TTL_RUNNING : this.watched() ? TTL_WATCHED : TTL_IDLE);
+  }
+
+  // Cửa sổ đã hết: lý do mở cửa sổ mới ngay, null = chưa được mở (giờ nghỉ, hết hạn mức tuần, vừa poke xong).
+  protected pokeReason(now: number): string | null {
+    if (this.active(now) || this.weeklySpent(now) || inQuiet(this.sched, now)) return null;
+    const last = this.saved.lastPoke;
+    if (last && now - last.at < (last.ok ? 60_000 : RETRY_MS)) return null;
+    const r = this.saved.snap?.resetsAt;
+    return r ? `cửa sổ hết lúc ${new Date(r).toLocaleTimeString('vi-VN')}` : 'chưa có cửa sổ';
+  }
+
+  protected save() {
+    return Bun.write(this.statePath, JSON.stringify(this.saved, null, 2)).catch(() => {});
+  }
+
+  info(): UsageInfo {
+    const now = Date.now();
+    const s = this.saved.snap;
+    const sched = this.sched;
+    const quietNow = inQuiet(sched, now);
+    let phase: UsagePhase;
+    // ChatGPT đọc hạn mức không cần poke, nên tắt tự đánh thức vẫn có số.
+    if (!this.enabled && this.provider === 'claude') phase = 'off';
+    else if (this.active(now)) phase = s?.status === 'rejected' ? 'blocked' : 'active';
+    else if (this.weeklySpent(now)) phase = 'blocked';
+    else if (!s && this.lastError) phase = 'unknown';
+    else phase = quietNow ? 'quiet' : 'idle';
+
+    // Lần tự poke kế tiếp: hết cửa sổ (+đệm), dời tới mốc nếu rơi vào giờ nghỉ.
+    let nextPokeAt: number | undefined;
+    if (phase === 'active' || phase === 'blocked' || phase === 'quiet' || phase === 'idle') {
+      let t = phase === 'blocked' && this.weeklySpent(now) ? s!.weeklyResetsAt! : this.active(now) ? s!.resetsAt! + BUFFER_MS : now;
+      if (sched && inQuiet(sched, t)) t = nextAnchor(sched, t);
+      nextPokeAt = t;
+    }
+    return {
+      provider: this.provider,
+      enabled: this.enabled,
+      account: this.account.id,
+      email: this.account.email,
+      phase,
+      fetchedAt: s?.fetchedAt,
+      fiveHour: s?.fiveHour ?? undefined,
+      resetsAt: s?.resetsAt ?? undefined,
+      weekly: s?.weekly ?? undefined,
+      weeklyResetsAt: s?.weeklyResetsAt ?? undefined,
+      status: s?.status ?? undefined,
+      error: this.lastError,
+      lastPoke: this.saved.lastPoke ? { at: this.saved.lastPoke.at, ok: this.saved.lastPoke.ok } : undefined,
+      nextPokeAt,
+      schedule: sched ? { resetAt: hhmm(sched.resetAt), pokeAt: hhmm(sched.pokeAt), quietFrom: hhmm(sched.quietFrom), quietNow } : undefined,
+    };
+  }
+}
+
+export class ClaudeWaker extends Waker {
+  private goodModel: string | undefined;
+
+  constructor(
+    cfg: WakeConfig,
+    statePath: string,
+    private claudePath: string | undefined,
+    watched: () => boolean,
+    private onChange: (u: UsageInfo) => void,
+    running: () => boolean = () => false,
+  ) {
+    super('claude', cfg, statePath, watched, running);
+  }
+
   async init() {
     this.saved = (await readJson(this.statePath)) ?? {};
     await this.readAccount();
     if (!this.enabled) return;
-    const s = this.sched;
-    console.log(
-      s
-        ? `[wakeup] claude: reset ${hhmm(s.resetAt)} mỗi ngày, poke ${hhmm(s.pokeAt)}, nghỉ ${hhmm(s.quietFrom)}–${hhmm(s.pokeAt)}`
-        : '[wakeup] claude: không có mốc neo, poke ngay khi reset',
-    );
+    this.logSchedule();
     setInterval(() => void this.tick(), TICK_MS);
     void this.tick();
   }
@@ -143,38 +239,18 @@ export class ClaudeWaker {
     this.account = { id: j?.oauthAccount?.accountUuid, email: j?.oauthAccount?.emailAddress };
   }
 
-  isActive() {
-    return this.active(Date.now());
-  }
-
-  private active(now: number) {
-    const r = this.saved.snap?.resetsAt;
-    return !!r && now < r + BUFFER_MS;
-  }
-
-  // Hết hạn mức tuần thì poke cũng vô ích tới khi tuần lật.
-  private weeklySpent(now: number) {
-    const s = this.saved.snap;
-    return !!s && (s.weekly ?? 0) >= 100 && !!s.weeklyResetsAt && s.weeklyResetsAt > now;
-  }
-
   private async tick() {
     if (this.busy || !this.enabled) return;
     const now = Date.now();
     if (now < this.backoffUntil) return;
-    const snap = this.saved.snap;
     if (this.active(now)) {
       // Cửa sổ đang mở: probe không mở thêm gì, chỉ làm mới số.
-      if (!snap || now - snap.fetchedAt >= (this.watched() ? TTL_WATCHED : TTL_IDLE)) await this.run('refresh');
+      if (this.stale(now)) await this.run('refresh');
       return;
     }
-    if (this.weeklySpent(now)) return;
     // Cửa sổ đã hết (hoặc chưa biết): trong giờ nghỉ thì giữ lại tới mốc, ngoài giờ nghỉ thì mở ngay.
-    if (inQuiet(this.sched, now)) return;
-    const last = this.saved.lastPoke;
-    if (last && now - last.at < (last.ok ? 60_000 : RETRY_MS)) return;
-    const why = snap?.resetsAt ? `cửa sổ hết lúc ${new Date(snap.resetsAt).toLocaleTimeString('vi-VN')}` : 'chưa có cửa sổ';
-    await this.run('poke', why);
+    const why = this.pokeReason(now);
+    if (why) await this.run('poke', why);
   }
 
   // Probe (cũng là poke). Chạy một lần một lúc; lỗi thì giữ số cũ, không bịa số mới.
@@ -205,7 +281,7 @@ export class ClaudeWaker {
             `[wakeup] claude: ${fresh ? `poke (${why})` : 'cửa sổ đã mở sẵn'} → ${r.fiveHour ?? '?'}%, reset ${r.resetsAt ? new Date(r.resetsAt).toLocaleString('vi-VN') : '?'}`,
           );
       }
-      await Bun.write(this.statePath, JSON.stringify(this.saved, null, 2)).catch(() => {});
+      await this.save();
       this.onChange(this.info());
     })().finally(() => {
       this.busy = null;
@@ -218,33 +294,38 @@ export class ClaudeWaker {
     const cred = await readJson(resolve(homedir(), '.claude', '.credentials.json'));
     token = cred?.claudeAiOauth?.accessToken;
     if (!token) return { error: 'Không có token OAuth trong ~/.claude/.credentials.json' };
-    let res: Response;
-    try {
-      res = await fetch('https://api.anthropic.com/v1/messages', {
-        method: 'POST',
-        headers: {
-          authorization: `Bearer ${token}`,
-          'anthropic-version': '2023-06-01',
-          'anthropic-beta': 'oauth-2025-04-20',
-          'anthropic-client-platform': 'claude_cli',
-          'content-type': 'application/json',
-        },
-        body: JSON.stringify({
-          model: this.cfg.probeModel || 'claude-haiku-4-5-20251001',
-          max_tokens: 1,
-          messages: [{ role: 'user', content: '.' }],
-        }),
-        signal: AbortSignal.timeout(30_000),
-      });
-    } catch (err) {
-      return { error: `Không gọi được API: ${(err as Error).message}` };
+    // Model probe có thể bị chặn riêng (02/12/2026: claude-haiku-5-5 trả 429 trơn, không header, dù hạn mức còn):
+    // thử lần lượt, model nào trả được header thì nhớ để lần sau thử trước.
+    const models = [...new Set([this.goodModel, this.cfg.probeModel, ...PROBE_MODELS].filter((m): m is string => !!m))];
+    let res: Response | undefined;
+    for (const model of models) {
+      try {
+        res = await fetch('https://api.anthropic.com/v1/messages', {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${token}`,
+            'anthropic-version': '2023-06-01',
+            'anthropic-beta': 'oauth-2025-04-20',
+            'anthropic-client-platform': 'claude_cli',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ model, max_tokens: 1, messages: [{ role: 'user', content: '.' }] }),
+          signal: AbortSignal.timeout(30_000),
+        });
+      } catch (err) {
+        return { error: `Không gọi được API: ${(err as Error).message}` };
+      }
+      void res.body?.cancel();
+      const snap = parseHeaders(res.headers);
+      if (snap) {
+        if (model !== this.goodModel) console.log(`[wakeup] claude: probe bằng ${model}`);
+        this.goodModel = model;
+        if (res.status === 429) snap.status = 'rejected';
+        return snap;
+      }
+      if (res.status === 401) break;
     }
-    void res.body?.cancel();
-    const snap = parseHeaders(res.headers);
-    if (snap) {
-      if (res.status === 429) snap.status = 'rejected';
-      return snap;
-    }
+    if (!res) return { error: 'Không có model probe nào' };
     // Token hết hạn: chỉ CLI làm mới được. Cho nó chạy một lượt thật (ghi lại .credentials.json) rồi probe lại.
     if (res.status === 401 && allowRefresh && this.claudePath) {
       console.log('[wakeup] claude: token hết hạn, nhờ claude -p làm mới');
@@ -260,44 +341,6 @@ export class ClaudeWaker {
       return this.probe(false);
     }
     return { error: res.status === 429 ? 'Hết hạn mức (429, không có header)' : `API trả ${res.status} không kèm số liệu` };
-  }
-
-  info(): UsageInfo {
-    const now = Date.now();
-    const s = this.saved.snap;
-    const sched = this.sched;
-    const quietNow = inQuiet(sched, now);
-    let phase: UsagePhase;
-    if (!this.enabled) phase = 'off';
-    else if (this.active(now)) phase = s?.status === 'rejected' ? 'blocked' : 'active';
-    else if (this.weeklySpent(now)) phase = 'blocked';
-    else if (!s && this.lastError) phase = 'unknown';
-    else phase = quietNow ? 'quiet' : 'idle';
-
-    // Lần tự poke kế tiếp: hết cửa sổ (+đệm), dời tới mốc nếu rơi vào giờ nghỉ.
-    let nextPokeAt: number | undefined;
-    if (phase === 'active' || phase === 'blocked' || phase === 'quiet' || phase === 'idle') {
-      let t = phase === 'blocked' && this.weeklySpent(now) ? s!.weeklyResetsAt! : this.active(now) ? s!.resetsAt! + BUFFER_MS : now;
-      if (sched && inQuiet(sched, t)) t = nextAnchor(sched, t);
-      nextPokeAt = t;
-    }
-    return {
-      provider: 'claude',
-      enabled: this.enabled,
-      account: this.account.id,
-      email: this.account.email,
-      phase,
-      fetchedAt: s?.fetchedAt,
-      fiveHour: s?.fiveHour ?? undefined,
-      resetsAt: s?.resetsAt ?? undefined,
-      weekly: s?.weekly ?? undefined,
-      weeklyResetsAt: s?.weeklyResetsAt ?? undefined,
-      status: s?.status ?? undefined,
-      error: this.lastError,
-      lastPoke: this.saved.lastPoke ? { at: this.saved.lastPoke.at, ok: this.saved.lastPoke.ok } : undefined,
-      nextPokeAt,
-      schedule: sched ? { resetAt: hhmm(sched.resetAt), pokeAt: hhmm(sched.pokeAt), quietFrom: hhmm(sched.quietFrom), quietNow } : undefined,
-    };
   }
 }
 

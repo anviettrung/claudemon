@@ -210,6 +210,7 @@
 [data-style="aero"][data-scheme="dark"] .usage-card { box-shadow: 0 2px 8px rgb(0 0 0 / .3), inset 0 1px rgb(255 255 255 / .1); }
 [data-style="aero"] :is(.usage-bar, .ctx-bar) { height: 9px; background: linear-gradient(180deg, #dfe9f1, #f4f8fb); border: 1px solid #a9c2d6; box-shadow: inset 0 1px 2px rgb(0 0 0 / .12); }
 [data-style="aero"][data-scheme="dark"] :is(.usage-bar, .ctx-bar) { background: linear-gradient(180deg, #08182a, #12283e); border-color: #2e5070; }
+[data-style="aero"] .usage-cell .usage-bar { height: 6px; }
 [data-style="aero"] .usage-bar i, [data-style="aero"] .ctx-bar span { background: var(--progress); }
 [data-style="aero"] .usage-bar[data-level="mid"] i { background: linear-gradient(180deg, #fff0a8 0%, #f2c230 50%, #dba300 51%, #f5cc3a 100%); }
 [data-style="aero"] .usage-bar[data-level="high"] i { background: linear-gradient(180deg, #ffb3b3 0%, #e5434a 50%, #c5232b 51%, #ea5158 100%); }
@@ -236,7 +237,7 @@
 [data-style="aero"] .msg-assistant code { border: 1px solid color-mix(in srgb, var(--line) 70%, transparent); }
 [data-style="aero"] .msg-assistant pre code { border: 0; }
 [data-style="aero"] :is(.msg-assistant, .tool) pre { border: 1px solid var(--line); box-shadow: inset 0 1px 3px rgb(0 50 100 / .08); }
-[data-style="aero"] .empty-mark { background: var(--aqua); -webkit-background-clip: text; background-clip: text; color: transparent; }
+[data-style="aero"] .empty-mark i { box-shadow: inset 0 1px 1px rgb(255 255 255 / .6); }
 [data-style="aero"] .tool { background: var(--panel); border-color: var(--line); }
 [data-style="aero"] .tgroup-head:hover { background: var(--hover); }
 [data-style="aero"] .spinner { border-color: color-mix(in srgb, var(--accent) 22%, transparent); border-top-color: var(--accent); }
@@ -276,6 +277,8 @@
 [data-style="aero"] :is(.menu-item, .slash-item) { border: 1px solid transparent; }
 [data-style="aero"] :is(.menu-item:hover, .menu-item:focus-visible, .slash-item:hover, .slash-item.on) { background: var(--hover); border-color: color-mix(in srgb, var(--select-edge) 60%, transparent); }
 [data-style="aero"] .menu-item.on { background: var(--select); border-color: var(--select-edge); }
+[data-style="aero"] :is(.mi-tile, .mi-btn):hover { background: var(--hover); }
+[data-style="aero"] .mi-seg button.on { background: var(--btn); box-shadow: 0 0 0 1px var(--btn-edge); }
 [data-style="aero"] .menu-title { background: var(--titlebar); margin: -5px -5px 4px; border-bottom: 1px solid var(--glass-edge); }
 [data-style="aero"] .menu.sheet .menu-title { margin: -6px -8px 4px; }
 [data-style="aero"] .menu-backdrop { background: rgb(0 40 80 / .3); }
