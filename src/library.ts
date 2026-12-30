@@ -14,10 +14,11 @@ const POLL_MS = 60_000;
 const PUSH_DELAY_MS = 1500;
 
 // Các nhóm bản ghi trong library.json; mỗi nhóm gộp theo từng bản ghi.
-const KEYS = ['folders', 'sessions', 'paths', 'projects', 'projectDefs', 'tasks', 'checklists', 'checklistRuns', 'checkResults'] as const;
+const KEYS = ['documents', 'folders', 'sessions', 'paths', 'projects', 'projectDefs', 'tasks', 'checklists', 'checklistRuns', 'checkResults', 'patches', 'habitLog', 'habitMarks', 'quickActions', 'todos', 'briefs', 'runs', 'worklog', 'worklogGroups'] as const;
 
 export const emptyLibrary = (): Library => ({
   version: 1,
+  documents: {},
   folders: {},
   sessions: {},
   paths: {},
@@ -27,6 +28,15 @@ export const emptyLibrary = (): Library => ({
   checklists: {},
   checklistRuns: {},
   checkResults: {},
+  patches: {},
+  habitLog: {},
+  habitMarks: {},
+  quickActions: {},
+  todos: {},
+  briefs: {},
+  runs: {},
+  worklog: {},
+  worklogGroups: {},
 });
 
 // Mốc thời gian cho một lần sửa: luôn lớn hơn mốc đang có, để lần sửa sau thắng kể cả khi đồng hồ
@@ -70,6 +80,8 @@ const SHA = /^[0-9a-f]{40}$/;
 function imagesOf(lib: Library): string[] {
   const out = new Set<string>();
   for (const t of Object.values(lib.tasks ?? {})) if (!t.deleted) for (const i of t.images ?? []) if (SHA.test(i.sha)) out.add(i.sha);
+  // HTML uses the same content-addressed blob tree as task images.
+  for (const d of Object.values(lib.documents ?? {})) if (!d.deleted && SHA.test(d.sha)) out.add(d.sha);
   return [...out].sort();
 }
 

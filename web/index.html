@@ -54,13 +54,27 @@
         </button>
       </div>
       <button class="usage-card" id="usageCard" type="button" hidden></button>
+      <div class="side-links">
+        <button class="assistant-btn" id="assistantBtn" type="button" aria-label="Trợ lý">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5.5h14M5 12h9M5 18.5h6"/><path d="M15.5 17l2 2 3.5-4"/></svg>
+          <span>Trợ lý</span><span class="assistant-badge" id="assistantBadge" hidden></span>
+        </button>
+        <button class="assistant-btn" id="worklogBtn" type="button" aria-label="Nhật ký làm việc">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="4.5" height="4.5" rx="1"/><rect x="9.75" y="4" width="4.5" height="4.5" rx="1"/><rect x="15.5" y="4" width="4.5" height="4.5" rx="1"/><rect x="4" y="9.75" width="4.5" height="4.5" rx="1"/><rect x="9.75" y="9.75" width="4.5" height="4.5" rx="1"/><rect x="4" y="15.5" width="4.5" height="4.5" rx="1"/></svg>
+          <span>Nhật ký</span>
+        </button>
+      </div>
+      <a class="assistant-btn" href="/documents" style="text-decoration:none" target="_blank" rel="noopener">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h6v16H4zM13 5l5-1 3 15-5 1zM4 8h6"/></svg>
+        <span>Tài liệu</span>
+      </a>
       <button class="new-btn" id="newBtn" type="button">
-        <span aria-hidden="true">＋</span> Session mới
+        <span aria-hidden="true"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6v12M6 12h12"/></svg></span>Session mới
       </button>
       <div class="search-row">
-        <input class="search" id="search" type="search" placeholder="Tìm session, hoặc #nhãn…" autocomplete="off">
-        <button class="icon-btn folder-btn" id="newFolderBtn" type="button" title="Thư mục mới" aria-label="Thư mục mới">＋▭</button>
-        <button class="icon-btn folder-btn select-btn" id="selectBtn" type="button" title="Chọn nhiều session để xoá hoặc chuyển thư mục" aria-label="Chọn nhiều" aria-pressed="false">☑</button>
+        <input class="search" id="search" type="search" placeholder="Tìm session hoặc #nhãn" autocomplete="off">
+        <button class="icon-btn folder-btn" id="newFolderBtn" type="button" title="Thư mục mới" aria-label="Thư mục mới"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/><path d="M12 11v5M9.5 13.5h5"/></svg></button>
+        <button class="icon-btn folder-btn select-btn" id="selectBtn" type="button" title="Chọn nhiều session để xoá hoặc chuyển thư mục" aria-label="Chọn nhiều" aria-pressed="false"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8.5 12l2.5 2.5 4.5-5"/></svg></button>
       </div>
       <div class="view-switch" id="viewSwitch" role="tablist" aria-label="Cách xếp danh sách">
         <button type="button" role="tab" data-view="machine">Máy</button>
@@ -84,7 +98,7 @@
 
     <main class="main">
       <header class="topbar">
-        <button class="icon-btn back-btn" id="backBtn" type="button" aria-label="Về danh sách session">‹</button>
+        <button class="icon-btn back-btn" id="backBtn" type="button" aria-label="Về danh sách session"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 6l-6 6 6 6"/></svg></button>
         <button class="icon-btn side-toggle desk-only" id="sideToggle" type="button" aria-controls="sidebar" aria-expanded="true" title="Ẩn thanh bên (Ctrl+B)" aria-label="Ẩn thanh bên">
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M9.5 4.5v15"/></svg>
         </button>
@@ -94,34 +108,45 @@
         </div>
         <select class="mode desk-only" id="mode" title="Chế độ quyền" hidden></select>
         <button class="ghost-btn desk-only" id="closeBtn" type="button" hidden title="Tắt tiến trình của session (lịch sử vẫn giữ)">Đóng</button>
-        <button class="icon-btn top-more" id="topMoreBtn" type="button" hidden aria-label="Tuỳ chọn session">⋯</button>
+        <button class="icon-btn top-more" id="topMoreBtn" type="button" hidden aria-label="Tuỳ chọn session"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="12" r="1" fill="currentColor"/><circle cx="12" cy="12" r="1" fill="currentColor"/><circle cx="18" cy="12" r="1" fill="currentColor"/></svg></button>
       </header>
 
-      <div class="warn" id="warn" hidden>Session này có thể đang mở ở nơi khác (Claude desktop hoặc CLI). Chạy song song hai nơi có thể làm rối lịch sử.</div>
+      <div class="warn" id="warn" hidden>Session này có thể đang mở ở nơi khác (app Claude, Codex hoặc CLI). Chạy song song hai nơi có thể làm rối lịch sử.</div>
 
       <section class="chat" id="chat" aria-live="polite">
         <div class="empty" id="empty">
-          <div class="empty-mark">✦</div>
+          <div class="empty-mark" aria-hidden="true"><i></i><i></i><i></i></div>
           <p>Chọn một session bên trái, hoặc mở session mới.</p>
         </div>
         <div class="messages" id="messages"></div>
         <div class="new-panel" id="newPanel" hidden>
-          <div class="empty-mark" aria-hidden="true">✦</div>
+          <div class="empty-mark" aria-hidden="true"><i></i><i></i><i></i></div>
           <h2>Session mới</h2>
           <div class="new-fields">
             <label class="field">
               <span class="field-label">Máy</span>
               <select id="newMachine"></select>
             </label>
+            <div class="field" id="newProviderField">
+              <span class="field-label" id="providerLabel">Chạy bằng</span>
+              <div class="mi-seg provider-seg" id="newProvider" role="group" aria-labelledby="providerLabel">
+                <button type="button" data-provider="claude">Claude</button>
+                <button type="button" data-provider="codex" hidden>ChatGPT</button>
+                <button type="button" data-provider="auto">Auto</button>
+              </div>
+              <p class="new-hint provider-hint" id="providerHint" hidden></p>
+            </div>
             <div class="field">
               <span class="field-label" id="cwdLabel">Thư mục làm việc</span>
+              <div id="newFixed" role="group" aria-label="Mục cố định"></div>
+              <div class="pin-chips" id="newPins" role="group" aria-label="Dự án đã ghim"></div>
               <div class="path-row">
-                <button type="button" class="picker" id="newCwdBtn" aria-labelledby="cwdLabel" aria-haspopup="menu">
+                <button type="button" class="picker" id="newCwdBtn" aria-labelledby="cwdLabel newCwdName" aria-haspopup="dialog">
                   <span class="picker-name" id="newCwdName">Chọn thư mục</span>
                   <span class="picker-path" id="newCwdPath"></span>
-                  <span class="picker-chev" aria-hidden="true">▾</span>
+                  <span class="picker-chev" aria-hidden="true"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10l5 5 5-5"/></svg></span>
                 </button>
-                <button type="button" class="icon-btn add-path-btn" id="addPathBtn" title="Thêm đường dẫn" aria-label="Thêm đường dẫn">＋</button>
+                <button type="button" class="icon-btn add-path-btn" id="addPathBtn" title="Thêm đường dẫn" aria-label="Thêm đường dẫn"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6v12M6 12h12"/></svg></button>
               </div>
               <div class="add-path" id="addPathRow" hidden>
                 <input id="addPathInput" placeholder="Dán đường dẫn, vd D:\Projects\du-an" autocomplete="off" autocapitalize="off" spellcheck="false">
@@ -138,10 +163,13 @@
       <div class="asks" id="asks"></div>
 
       <form class="composer" id="composer" hidden>
+        <div class="pause-bar" id="pauseBar" role="status" hidden></div>
         <div class="slash-menu" id="slashMenu" role="listbox" aria-label="Lệnh" hidden></div>
+        <div class="shell-hint" id="shellHint" role="status" hidden></div>
+        <div class="quick-bar" id="quickBar" role="toolbar" aria-label="Nút nhanh"></div>
         <div class="composer-box" id="composerBox">
           <div class="attach-tray" id="attachTray" hidden></div>
-          <textarea id="input" rows="1" placeholder="Nhắn cho Claude…" autocomplete="off"></textarea>
+          <textarea id="input" rows="1" placeholder="Nhắn cho Claude… (!lệnh: chạy terminal)" autocomplete="off"></textarea>
           <div class="voice-bar" id="voiceBar" hidden>
             <button class="cbtn" id="voiceCancel" type="button" aria-label="Huỷ ghi âm" title="Huỷ (bỏ chữ vừa nói)">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
@@ -151,7 +179,7 @@
             <button class="voice-stop" id="voiceStop" type="button" aria-label="Dừng ghi âm" title="Dừng ghi âm (giữ chữ để sửa)">
               <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>
             </button>
-            <button class="send-btn" id="voiceSend" type="button" aria-label="Dừng và gửi" title="Dừng và gửi">↑</button>
+            <button class="send-btn" id="voiceSend" type="button" aria-label="Dừng và gửi" title="Dừng và gửi"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
           </div>
           <div class="composer-row">
             <button class="cbtn" id="attachBtn" type="button" aria-label="Đính kèm tệp hoặc ảnh" title="Đính kèm (hoặc dán / kéo thả ảnh)">
@@ -162,18 +190,21 @@
               <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
             </button>
             <span class="row-spacer"></span>
-            <button class="model-pill" id="modelBtn" type="button" aria-haspopup="menu" title="Đổi model và effort"><span id="modelLabel">Model</span><span aria-hidden="true">▾</span></button>
+            <button class="model-pill" id="modelBtn" type="button" aria-haspopup="menu" title="Đổi model và effort"><span id="modelLabel">Model</span><span aria-hidden="true"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10l5 5 5-5"/></svg></span></button>
             <button class="ctx-ring" id="ctxBtn" type="button" aria-label="Mức dùng context" hidden>
               <svg viewBox="0 0 36 36" aria-hidden="true"><circle class="ctx-track" cx="18" cy="18" r="15"/><circle class="ctx-fill" id="ctxFill" cx="18" cy="18" r="15"/></svg>
             </button>
             <button class="stop-btn" id="stopBtn" type="button" aria-label="Dừng lượt đang chạy" title="Dừng lượt đang chạy" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/></svg></button>
-            <button class="send-btn" id="sendBtn" type="submit" aria-label="Gửi">↑</button>
+            <button class="send-btn" id="sendBtn" type="submit" aria-label="Gửi"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
           </div>
         </div>
         <input type="file" id="fileInput" multiple hidden>
       </form>
 
       <section class="tasks-page" id="tasksPage" aria-label="Task của dự án" hidden></section>
+      <section class="tasks-page" id="habitsPage" aria-label="Thói quen" hidden></section>
+      <section class="tasks-page" id="assistantPage" aria-label="Trợ lý" hidden></section>
+      <section class="tasks-page" id="worklogPage" aria-label="Nhật ký" hidden></section>
     </main>
   </div>
 

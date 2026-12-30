@@ -1,13 +1,13 @@
 // Chụp màn hình giao diện ClaudeMon (thường là bản xem trước scripts/ui-preview.ts) bằng Chrome headless qua DevTools
 // Protocol: giả lập đúng cỡ điện thoại, sáng / tối, từng theme.
 //   bun run scripts/ui-shots.ts [thư mục ra] [url]
-// Mặc định: url http://127.0.0.1:7430/#Z/s1, thư mục ra %TEMP%\claudemon-shots.
+// Mặc định: url http://127.0.0.1:7430/#A/s1, thư mục ra %TEMP%\claudemon-shots.
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
 const out = process.argv[2] ?? join(tmpdir(), 'claudemon-shots');
-const url = process.argv[3] ?? 'http://127.0.0.1:7430/#Z/s1';
+const url = process.argv[3] ?? 'http://127.0.0.1:7430/#A/s1';
 mkdirSync(out, { recursive: true });
 
 const chrome = ['C:/Program Files/Google/Chrome/Application/chrome.exe', 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe']

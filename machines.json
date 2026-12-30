@@ -9,8 +9,35 @@
     "userHeader": ""
   },
   "wakeup": {
-    "_doc": "Tự mở lại cửa sổ 5 giờ của Claude (src/wakeup.ts). dailyResetAt = giờ muốn reset mỗi ngày; không mở cửa sổ mới từ quietFrom tới dailyResetAt - windowHours. Bật bằng enabled: true.",
-    "claude": { "enabled": false, "dailyResetAt": "10:30", "quietFrom": "00:00", "windowHours": 5 }
+    "_doc": "Tự mở lại cửa sổ 5 giờ của Claude (src/wakeup.ts) và ChatGPT (src/wakeup-codex.ts), mỗi bên một mốc. dailyResetAt = giờ muốn reset mỗi ngày; không mở cửa sổ mới từ quietFrom tới dailyResetAt - windowHours. Bật bằng enabled: true.",
+    "claude": { "enabled": false, "dailyResetAt": "10:30", "quietFrom": "00:00", "windowHours": 5 },
+    "codex": { "enabled": false, "dailyResetAt": "11:30", "quietFrom": "00:00", "windowHours": 5 }
+  },
+  "route": {
+    "_doc": "Chế độ Auto của Session mới (src/route.ts): model rẻ đọc tin đầu rồi chọn model và effort. Có thể thêm codexModel; bỏ trống = model rẻ mới nhất.",
+    "claudeModel": "haiku"
+  },
+  "assistant": {
+    "_doc": "Trợ lý (src/assistant.ts): bản tin sáng lúc briefAt, nhắc việc, tự làm việc vào giờ trống (học từ lịch sử learnDays ngày, cộng idleExtra) khi bạn đã im quietMin phút và hạn mức dưới budget (%). Tốn hạn mức Claude nên mặc định tắt. machines: thứ tự máy làm trợ lý, bỏ trống = theo danh sách máy; máy sau chỉ làm thay khi dùng Tailscale. block: skill và server MCP cấm khi tự chạy (vd skill deploy của bạn).",
+    "enabled": false,
+    "machines": [],
+    "briefAt": "08:30",
+    "quietMin": 45,
+    "learnDays": 28,
+    "idleExtra": [],
+    "budget": { "fiveHour": 60, "weekly": 80 },
+    "maxRunMin": 60,
+    "maxRunsPerDay": 6,
+    "respectQuiet": true,
+    "block": { "skills": [], "mcpServers": [] }
+  },
+  "worklog": {
+    "_doc": "Nhật ký làm việc (src/worklog.ts): từ giờ at, máy trợ lý tóm tắt các ngày trước còn thiếu (tối đa backfillDays) bằng một session model; cần bật cả assistant. workRemotes: kho git có remote origin chứa chuỗi này thì tính là việc Công ty, vd [\"github.com/my-company/\"].",
+    "enabled": false,
+    "at": "08:00",
+    "backfillDays": 3,
+    "model": "sonnet",
+    "workRemotes": []
   },
   "machines": [
     { "name": "PC1", "computer": "DESKTOP-XXXXXXX", "host": "pc1", "url": "" },

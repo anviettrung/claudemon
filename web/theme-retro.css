@@ -195,6 +195,7 @@
 [data-style="retro"] .usage-who, [data-style="retro"] .usage-label { color: var(--text); }
 [data-style="retro"] .usage-bar, [data-style="retro"] .ctx-bar { height: 14px; background: var(--panel); box-shadow: var(--bevel-in); padding: 2px 3px; }
 [data-style="retro"] :is(.usage-bar, .ctx-bar) :is(i, span) { --bar: var(--select); background: repeating-linear-gradient(90deg, var(--bar) 0 7px, transparent 7px 9px) !important; }
+[data-style="retro"] .usage-cell .usage-bar { height: 9px; padding: 2px; }
 [data-style="retro"] .usage-bar[data-level="mid"] i { --bar: var(--busy); }
 [data-style="retro"] .usage-bar[data-level="high"] i { --bar: var(--ask); }
 
@@ -289,6 +290,14 @@
 [data-style="retro"] .menu-item.danger { color: var(--ask); }
 [data-style="retro"] .menu-item.danger:hover { color: var(--select-text); }
 [data-style="retro"] .menu-label { color: var(--text); border-top: 1px solid var(--win-shadow); box-shadow: inset 0 1px var(--win-light); }
+[data-style="retro"] .menu-item:is(:hover, :focus-visible, .on) :is(.mi-icon, .mi-sub, .mi-value) { color: inherit; }
+[data-style="retro"] :is(.mi-tile, .mi-btn, .mi-seg button) { background: var(--win-face); border: 0; color: var(--text); box-shadow: var(--bevel-out); }
+[data-style="retro"] .mi-tile .mi-icon { color: var(--text); }
+[data-style="retro"] .mi-seg { background: none; padding: 0; gap: 0; }
+[data-style="retro"] :is(.mi-tile, .mi-btn, .mi-seg button):active, [data-style="retro"] .mi-seg button.on { box-shadow: var(--bevel-press); color: var(--text); font-weight: 700; }
+[data-style="retro"] .mi-switch { background: var(--win-shadow); box-shadow: var(--bevel-in); }
+[data-style="retro"] .mi-switch[aria-checked="true"] { background: var(--select); }
+[data-style="retro"] .mi-switch::after { background: var(--win-face); box-shadow: var(--bevel-out); }
 [data-style="retro"] .menu-title { margin: -3px -3px 4px; padding: 6px 10px; }
 [data-style="retro"] .menu-cancel { border-top: 0 !important; box-shadow: var(--bevel-out); margin-top: 6px; color: var(--text); text-align: center; }
 [data-style="retro"] .menu-backdrop { background: rgb(0 0 0 / .45); animation: none; }
@@ -391,3 +400,6 @@
 [data-style="retro"] .code-copy.done { color: var(--text); font-weight: 700; }
 [data-style="retro"] .code-lang { color: var(--dos-text); opacity: .75; }
 [data-style="retro"] .msg-copy { border-radius: 0; }
+
+/* Thẻ duyệt quyền đã có thanh tiêu đề ⚠ kiểu Win95, thanh hạn mức đã chia ô: bỏ dòng đầu và vạch chia của theme Claude */
+[data-style="retro"] .ask-kicker, [data-style="retro"] .usage-bar::after { display: none; }

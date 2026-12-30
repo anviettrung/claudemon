@@ -1,16 +1,40 @@
 // Giao diện ClaudeMon: nối tới agent của mọi máy trong machines.json, gộp session theo máy.
+import { reviewSprite } from './gifreview.ts';
 import DOMPurify from 'dompurify';
 import { marked } from 'marked';
 import { htmlViewerOpen, openHtmlViewer } from './htmlview.ts';
+import { csvViewerOpen, isCsvName, openCsvViewer } from './csvview.ts';
 import { makeZoomable, openLightbox } from './lightbox.ts';
 import { enhanceTables, inScrollableTable, setupTables } from './mdtable.ts';
-import { enhanceCode, messageCopyButton, setupCopy, setupTurnHover } from './copy.ts';
+import { copyText, enhanceCode, messageCopyButton, setupCopy, setupTurnHover } from './copy.ts';
+import { PATCH_ROLE_LABEL, PATCH_ROLES, PATCH_SECTION_LABEL, PATCH_SECTIONS, PATCH_STATUSES } from '../src/protocol.ts';
+import {
+  exportedItems,
+  groupRuns,
+  itemProgress,
+  normPatchItems,
+  PATCH_STATUS_LABEL,
+  patchNoteMarkdown,
+  patchStats,
+  patchTeamMarkdown,
+  patchToText,
+  roleState,
+  textToPatchItems,
+} from '../src/patch.ts';
+import { cwdPicker, fixedTiles, type CwdGroups, type CwdRow } from './cwdpicker.ts';
+import { fillMenu, menuIcon, type MenuAction, type MenuItem } from './menu.ts';
 import { setThemePref, setupTheme, themePref } from './theme.ts';
+import { habitsLibraryChanged, habitsOpen, hideHabits, openHabits, quickLogHabit, setupHabits } from './habits.ts';
+import { assistantBadge, assistantLibraryChanged, assistantOpen, hideAssistant, openAssistant, setupAssistant } from './assistant.ts';
+import { setupSideToggle, sideToggleButton } from './sidetoggle.ts';
+import { hideWorklog, openWorklog, setupWorklog, worklogLibraryChanged, worklogOpen } from './worklog.ts';
+import { openQuickDialog, renderQuick, setupQuick } from './quick.ts';
 import { disablePush, enablePush, push, setupPush, testPush } from './push.ts';
 import type {
   Block,
   ChatMessage,
   ContextInfo,
+  CostInfo,
   DeleteResult,
   Effort,
   CheckResult,
@@ -19,15 +43,25 @@ import type {
   Library,
   LibraryChecklist,
   LibraryChecklistRun,
+  LibraryPatch,
+  PatchItem,
+  PatchRoleState,
+  PatchSection,
+  PatchStatus,
   LibraryProjectDef,
   LibraryTask,
   MachineInfo,
+  McpListResponse,
+  McpServerInfo,
   ModelOption,
   PermissionAsk,
   ProjectRoot,
   ServerEvent,
   SessionMeta,
+  ShellRunInfo,
   SessionSummary,
+  CodexInfo,
+  Provider,
   SlashCommandInfo,
   SyncState,
   TaskImage,
@@ -35,6 +69,7 @@ import type {
   TaskStatus,
   UsageInfo,
 } from '../src/protocol.ts';
+import { DEFAULT_EFFORT, defaultModel, familyOf } from '../src/pick.ts';
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -46,9 +81,11 @@ const MODE_LABELS: Record<string, string> = {
   plan: 'Plan mode',
   bypassPermissions: 'Bypass permissions',
 };
-// Mặc định cho session mới: Opus 5.5 · Medium · Bypass permissions.
+// Codex không có Plan mode và Bypass theo nghĩa của Claude Code: gọi đúng việc nó làm (src/codex.ts, policyOf).
+const CODEX_MODE_LABELS: Record<string, string> = { plan: 'Chỉ đọc', bypassPermissions: 'Full access' };
+const modeLabel = (m: string) => (curProvider() === 'codex' ? CODEX_MODE_LABELS[m] : undefined) ?? MODE_LABELS[m] ?? m;
+// Mặc định cho session mới: Opus / Astra mới nhất · Medium (src/pick.ts) · Bypass permissions, rồi agent tự chọn theo tin đầu.
 const NEW_SESSION_MODE = 'bypassPermissions';
-const NEW_SESSION_EFFORT: Effort = 'medium';
 
 // Một agent trên một máy.
 interface Conn {
@@ -59,6 +96,9 @@ interface Conn {
   sessions: SessionSummary[];
   retry: number;
   usage?: UsageInfo;
+  codex?: CodexInfo;
+  // Thư mục kho ClaudeMon trên máy này (mục luôn ghim trong ô chọn thư mục).
+  appRoot?: string;
   // Lúc nối WebSocket: yêu cầu duyệt agent phát lại ngay sau đó là cái cũ, không báo lại.
   openedAt?: number;
 }
@@ -69,19 +109,23 @@ const state = {
   conns: [] as Conn[],
   current: null as { conn: Conn; id: string } | null,
   messages: [] as ChatMessage[],
+  // Lệnh terminal ("!lệnh") của session đang mở mà chưa gửi kèm tin cho Claude.
+  shells: [] as ShellRunInfo[],
   streaming: '',
   asks: new Map<string, PermissionAsk & { machine: string }>(),
   lastResult: null as { ok: boolean; error?: string } | null,
   filter: '',
   collapsed: new Set<string>(),
-  library: { version: 1, folders: {}, sessions: {}, paths: {}, projects: {}, projectDefs: {}, tasks: {}, checklists: {}, checklistRuns: {}, checkResults: {} } as Library,
+  library: { version: 1, folders: {}, sessions: {}, paths: {}, projects: {}, projectDefs: {}, tasks: {}, checklists: {}, checklistRuns: {}, checkResults: {}, patches: {}, habitLog: {}, habitMarks: {}, quickActions: {} } as Library,
   sync: 'pending' as SyncState,
   syncError: undefined as string | undefined,
+  // Thư mục kho ClaudeMon trên máy đang phục vụ trang (session "nhờ Claude" của trang Thói quen mở ở đây).
+  appRoot: null as string | null,
 };
 
 // ---------- API ----------
 
-async function api<T = any>(conn: Conn, path: string, init?: { body?: unknown }): Promise<T> {
+async function api<T = any>(conn: Conn, path: string, init?: { body?: unknown; timeout?: number }): Promise<T> {
   if (conn.base === null) throw new Error(`Máy ${conn.machine.name} chưa có địa chỉ truy cập từ xa (url / Tailscale)`);
   const res = await fetch(conn.base + path, {
     // Gửi kèm cookie đăng nhập của lớp chuyển tiếp (vd CF_Authorization của Cloudflare Access) khi gọi sang máy khác.
@@ -89,12 +133,12 @@ async function api<T = any>(conn: Conn, path: string, init?: { body?: unknown })
     method: init?.body ? 'POST' : 'GET',
     headers: init?.body ? { 'content-type': 'application/json' } : undefined,
     body: init?.body ? JSON.stringify(init.body) : undefined,
-    signal: AbortSignal.timeout(20_000),
+    signal: AbortSignal.timeout(init?.timeout ?? 20_000),
   }).catch((err) => {
     throw new Error(err?.name === 'TimeoutError' ? `Agent ${conn.machine.name} không phản hồi, thử lại` : `Không nối được ${conn.machine.name}`);
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error ?? res.statusText);
+  if (!res.ok) throw Object.assign(new Error(data.error ?? res.statusText), { code: data.code as string | undefined });
   return data as T;
 }
 
@@ -111,6 +155,13 @@ function connect(conn: Conn) {
     renderSessions();
     renderConn();
     if (isDraft()) fillMachineOptions();
+    // Agent có thể vừa khởi động lại với bản mới.
+    void api<{ appRoot?: string }>(conn, '/api/info')
+      .then((i) => {
+        conn.appRoot = i.appRoot;
+        if (isDraft()) renderPins();
+      })
+      .catch(() => {});
     if (state.current?.conn === conn && state.current.id) void loadMessages(conn, state.current.id);
   };
   ws.onmessage = (ev) => handle(conn, JSON.parse(ev.data) as ServerEvent);
@@ -138,6 +189,29 @@ function renderConn() {
 
 // Session mới chưa gửi tin: state.current có id rỗng.
 const isDraft = () => !!state.current && !state.current.id;
+// Session chạy bằng Claude hay ChatGPT (Codex); id rỗng = session mới đang soạn.
+// Cách chạy session mới, nhớ theo thiết bị. auto: tự chọn model và effort theo tin đầu.
+type DraftMode = Provider | 'auto';
+const DRAFT_MODE_KEY = 'claudemon:draft-mode';
+let draftMode: DraftMode = (() => {
+  try {
+    const m = localStorage.getItem(DRAFT_MODE_KEY);
+    return m === 'claude' || m === 'codex' ? m : 'auto';
+  } catch {
+    return 'auto';
+  }
+})();
+// Máy không có Codex thì ChatGPT thành Claude, lựa chọn vẫn nhớ cho máy khác.
+const draftModeOn = (conn: Conn): DraftMode => (draftMode === 'codex' && !conn.codex?.available ? 'claude' : draftMode);
+// Auto chạy bằng Claude; Claude chạm ngưỡng tự dừng mà ChatGPT còn hạn mức thì chạy bằng ChatGPT.
+function draftProvider(conn: Conn): Provider {
+  const m = draftModeOn(conn);
+  if (m !== 'auto') return m;
+  return conn.usage?.autoPause?.hit && conn.codex?.available && !conn.codex.usage?.autoPause?.hit ? 'codex' : 'claude';
+}
+const providerOf = (conn: Conn, id: string): Provider => (id ? (conn.sessions.find((s) => s.id === id)?.provider ?? 'claude') : draftProvider(conn));
+const curProvider = (): Provider => (state.current ? providerOf(state.current.conn, state.current.id) : 'claude');
+const BOT: Record<Provider, string> = { claude: 'Claude', codex: 'ChatGPT' };
 const isCurrent = (conn: Conn, id: string) => state.current?.conn === conn && state.current.id === id;
 
 function handle(conn: Conn, e: ServerEvent) {
@@ -190,7 +264,7 @@ function handle(conn: Conn, e: ServerEvent) {
     case 'permission':
       state.asks.set(e.ask.requestId, { ...e.ask, machine: conn.machine.name });
       renderAsks();
-      alertUser(conn, e.ask.sessionId, askLabel(e.ask), e.ask.title ?? '', e.ask.requestId);
+      alertUser(conn, e.ask.sessionId, askLabel(e.ask, BOT[providerOf(conn, e.ask.sessionId)]), e.ask.title ?? '', e.ask.requestId);
       break;
     case 'permission_done':
       state.asks.delete(e.requestId);
@@ -206,12 +280,20 @@ function handle(conn: Conn, e: ServerEvent) {
       break;
     case 'meta':
       if (!isCurrent(conn, e.sessionId)) break;
-      meta = { ...meta, ...e.meta };
+      meta = { ...meta, ...e.meta, route: e.meta.route };
+      adoptRoute();
       renderComposerMeta();
+      renderMessages();
       break;
     case 'usage':
       conn.usage = e.usage;
       renderUsage();
+      if (isDraft()) renderProvider();
+      break;
+    case 'codex':
+      conn.codex = e.codex;
+      renderUsage();
+      if (isDraft()) renderProvider();
       break;
     case 'library':
       // Cách sắp xếp lấy từ agent của máy đang phục vụ trang; agent các máy tự đồng bộ với nhau qua git.
@@ -221,15 +303,65 @@ function handle(conn: Conn, e: ServerEvent) {
       state.syncError = e.syncError;
       // Đang sửa task thì không vẽ lại (giữ chữ đang gõ và con trỏ).
       if (taskView && !taskView.editing) renderTasks();
+      habitsLibraryChanged();
+      assistantLibraryChanged();
+      worklogLibraryChanged();
+      renderAssistantBtn();
       renderSessions();
       renderHeader();
+      if (isDraft()) renderPins();
       renderSync();
+      break;
+    case 'shell': {
+      if (!isCurrent(conn, e.run.sessionId)) break;
+      const i = state.shells.findIndex((r) => r.id === e.run.id);
+      if (e.run.sent || e.run.dropped) {
+        if (i >= 0) state.shells.splice(i, 1);
+      } else if (i >= 0) state.shells[i] = e.run;
+      else state.shells.push(e.run);
+      renderMessages();
+      break;
+    }
+    case 'notice':
+      // Thông báo của trợ lý (bản tin sáng, nhắc việc). Không xem app thì agent đã đẩy thông báo.
+      if (document.visibilityState === 'visible') showToast(e.title, e.body, () => openAssistantFrom(e.url));
       break;
   }
 }
 
-const askLabel = (ask: PermissionAsk) =>
-  ask.toolName === 'AskUserQuestion' ? 'Claude đang hỏi' : ask.toolName === 'ExitPlanMode' ? 'Cần duyệt kế hoạch' : `Cần duyệt: ${toolName(ask.toolName)}`;
+// Mở trang Trợ lý từ link thông báo (/#assistant, /#assistant/<id việc>, /#assistant/<id việc>/do = mở hộp Xử lí).
+function openAssistantFrom(url: string) {
+  const m = /#assistant\/([\w-]+)(?:\/(\w+))?/.exec(url);
+  showAssistant(m?.[1], m?.[2]);
+}
+
+function showAssistant(focus?: string, act?: string) {
+  closeMenu();
+  hideTasks();
+  hideHabits();
+  hideWorklog();
+  openAssistant(focus, act);
+}
+
+function showWorklog(day?: string) {
+  closeMenu();
+  hideTasks();
+  hideHabits();
+  hideAssistant();
+  openWorklog(day);
+}
+
+// Nút Trợ lý ở cột trái: số việc cần để mắt (chờ duyệt, gợi ý, tới hạn).
+function renderAssistantBtn() {
+  const n = assistantBadge(state.library);
+  const badge = $('assistantBadge');
+  badge.hidden = !n;
+  badge.textContent = String(n);
+  $('assistantBtn').setAttribute('aria-label', n ? `Trợ lý, ${n} việc cần xem` : 'Trợ lý');
+}
+
+const askLabel = (ask: PermissionAsk, bot: string) =>
+  ask.toolName === 'AskUserQuestion' ? `${bot} đang hỏi` : ask.toolName === 'ExitPlanMode' ? 'Cần duyệt kế hoạch' : `Cần duyệt: ${toolName(ask.toolName)}`;
 
 // Yêu cầu duyệt đã báo (agent phát lại yêu cầu đang chờ mỗi khi nối lại).
 const alerted = new Set<string>();
@@ -487,7 +619,7 @@ function sectionHead(
   toggle.setAttribute('aria-expanded', String(open));
   if (opts.title) toggle.title = opts.title;
   toggle.append(
-    Object.assign(document.createElement('span'), { className: 'chev', textContent: open ? '▾' : '▸' }),
+    chevEl('chev', open),
     Object.assign(document.createElement('span'), { className: 'mdot' }),
     Object.assign(document.createElement('span'), { className: 'mname', textContent: text }),
     Object.assign(document.createElement('span'), { className: 'mmeta', textContent: meta }),
@@ -495,7 +627,7 @@ function sectionHead(
   toggle.onclick = () => toggleGroup(key, defaultOpen);
   head.append(toggle);
   if (menu && !selecting) {
-    const more = button('⋯', 'more-btn', () => menu(more));
+    const more = iconButton('more', 'more-btn', () => menu(more));
     more.setAttribute('aria-label', `Tuỳ chọn ${text}`);
     head.append(more);
   }
@@ -548,6 +680,7 @@ function sessionRow(conn: Conn, s: SessionSummary, showMachine: boolean, showPro
     name.append(Object.assign(document.createElement('span'), { className: 'tags', textContent: ' ' + tags.map((t) => '#' + t).join(' ') }));
   b.append(dot);
   if (showMachine) b.append(Object.assign(document.createElement('span'), { className: 'mbadge', textContent: conn.machine.name }));
+  if (s.provider === 'codex') b.append(Object.assign(document.createElement('span'), { className: 'mbadge gpt', textContent: 'GPT', title: 'Chạy bằng ChatGPT (Codex)' }));
   if (showProject && s.cwd) name.append(Object.assign(document.createElement('span'), { className: 'proj', textContent: ' · ' + projectLabel(conn, s.cwd) }));
   const shownAt = showProject && timeBasis === 'created' ? (s.createdAt ?? s.lastModified) : s.lastModified;
   const act = activityOf(conn, s);
@@ -577,7 +710,7 @@ function sessionRow(conn: Conn, s: SessionSummary, showMachine: boolean, showPro
     return row;
   }
   b.onclick = () => openSession(conn, s.id);
-  const more = button('⋯', 'more-btn', () => openSessionMenu(conn, s, more));
+  const more = iconButton('more', 'more-btn', () => openSessionMenu(conn, s, more));
   more.setAttribute('aria-label', 'Tuỳ chọn session');
   row.append(b, more);
   return row;
@@ -686,7 +819,7 @@ function renderSessions() {
       if (open) for (const { conn, s } of free) list.append(sessionRow(conn, s, true));
     }
     renderByProject(list, unsorted.filter(({ s }) => !isScratch(s.cwd)));
-    if (!selecting && !q) list.append(button('＋ Dự án mới…', 'add-project', () => openProjectDialog(null)));
+    if (!selecting && !q) list.append(button('Dự án mới…', 'add-project', () => openProjectDialog(null)));
   } else if (sideView === 'time') renderByTime(list, unsorted);
   else renderByMachine(list, unsorted);
   renderSelectBar();
@@ -763,6 +896,7 @@ function renderByProject(list: HTMLElement, rest: Item[]) {
     if (!g.open) continue;
     if (!selecting) list.append(indent(taskLinkRow(id, open)));
     if (!selecting && liveChecklists(id).length) list.append(indent(checklistLinkRow(id)));
+    if (!selecting && livePatches(id).length) list.append(indent(patchLinkRow(id)));
     for (const conn of state.conns) {
       const mine = items.filter((x) => x.conn === conn);
       if (!mine.length) continue;
@@ -889,8 +1023,6 @@ function renderByTime(list: HTMLElement, rest: Item[]) {
 
 // ---------- Menu sắp xếp ----------
 
-// sub: dòng phụ chữ mờ (vd đường dẫn đầy đủ).
-type MenuItem = { label: string; sub?: string; run: () => void; on?: boolean; danger?: boolean } | string;
 let menuEl: HTMLElement | null = null;
 
 const isMobile = () => matchMedia('(max-width: 760px)').matches;
@@ -902,8 +1034,9 @@ function closeMenu() {
 }
 
 // Máy tính: menu nổi cạnh nút. Điện thoại: tấm trồi lên từ đáy, có lớp nền tối, bấm ra ngoài để đóng.
+// items là hàm thì chỉnh giá trị xong menu vẽ lại tại chỗ với giá trị mới, không đóng (các dạng mục: menu.ts).
 // matchWidth: menu rộng bằng nút mở nó (kiểu dropdown).
-function showMenu(anchor: HTMLElement, items: MenuItem[], heading?: string, matchWidth = false) {
+function showMenu(anchor: HTMLElement, items: MenuItem[] | (() => MenuItem[]), heading?: string, matchWidth = false) {
   closeMenu();
   const sheet = isMobile();
   // Hộp thoại modal nằm ở top layer: menu phải nằm trong hộp thoại thì mới hiện lên trên.
@@ -911,35 +1044,51 @@ function showMenu(anchor: HTMLElement, items: MenuItem[], heading?: string, matc
   const m = document.createElement('div');
   m.className = 'menu' + (sheet ? ' sheet' : '');
   m.setAttribute('role', 'menu');
-  if (sheet && heading) m.append(Object.assign(document.createElement('div'), { className: 'menu-title', textContent: heading }));
-  for (const it of items) {
-    if (typeof it === 'string') {
-      m.append(Object.assign(document.createElement('div'), { className: 'menu-label', textContent: it }));
-      continue;
-    }
-    const b = button(it.sub ? '' : (it.on ? '✓ ' : '') + it.label, 'menu-item' + (it.sub ? ' two-line' : '') + (it.on ? ' on' : '') + (it.danger ? ' danger' : ''), () => {
-      closeMenu();
-      it.run();
-    });
-    if (it.sub) {
-      b.append(
-        Object.assign(document.createElement('span'), { className: 'mi-label', textContent: it.label }),
-        Object.assign(document.createElement('span'), { className: 'mi-sub', textContent: `(${it.sub})` }),
-      );
-      b.title = it.sub;
-    }
-    b.setAttribute('role', 'menuitem');
-    m.append(b);
-  }
   if (sheet) {
     const backdrop = Object.assign(document.createElement('div'), { className: 'menu-backdrop' });
     backdrop.onclick = closeMenu;
     host.append(backdrop);
-    m.append(button('Huỷ', 'menu-item menu-cancel', closeMenu));
   }
   host.append(m);
-  if (!sheet) {
-    const r = anchor.getBoundingClientRect();
+  menuEl = m;
+  // Vị trí nút lúc mở: trang có thể vẽ lại (nút cũ bị thay) trong lúc menu còn mở.
+  const r = anchor.getBoundingClientRect();
+  // Các tầng menu con đang mở, tầng cuối đang hiện.
+  const stack: { items: () => MenuItem[]; title?: string }[] = [{ items: typeof items === 'function' ? items : () => items }];
+
+  const draw = () => {
+    if (menuEl !== m) return;
+    const top = stack[stack.length - 1];
+    const focused = [...m.querySelectorAll('button, select')].indexOf(document.activeElement as Element);
+    const scroll = m.scrollTop;
+    m.replaceChildren();
+    if (stack.length > 1) {
+      const back = button(top.title ?? '', 'menu-back', () => {
+        stack.pop();
+        draw();
+      });
+      back.insertAdjacentHTML('afterbegin', menuIcon('back'));
+      back.setAttribute('aria-label', `Quay lại, ${top.title}`);
+      m.append(back);
+    } else if (sheet && heading) m.append(Object.assign(document.createElement('div'), { className: 'menu-title', textContent: heading }));
+    fillMenu(m, top.items(), {
+      close: closeMenu,
+      refresh: draw,
+      open: (sub, title) => {
+        stack.push({ items: sub, title });
+        draw();
+        m.scrollTop = 0;
+      },
+    });
+    m.classList.toggle('rich', !!m.querySelector('.mi-set, .mi-tiles'));
+    if (sheet) m.append(button('Đóng', 'menu-item menu-cancel', closeMenu));
+    else place();
+    m.scrollTop = scroll;
+    if (!sheet) (m.querySelectorAll<HTMLElement>('button, select')[Math.max(0, focused)] ?? m.querySelector<HTMLElement>('button'))?.focus({ preventScroll: true });
+  };
+
+  const place = () => {
+    m.style.maxHeight = '';
     if (matchWidth) {
       // Dropdown: rộng bằng ô chọn, nằm ngay dưới (hoặc ngay trên nếu dưới hẹp), cuộn trong phần còn trống.
       m.style.width = `${Math.min(r.width, innerWidth - 16)}px`;
@@ -958,9 +1107,9 @@ function showMenu(anchor: HTMLElement, items: MenuItem[], heading?: string, matc
     }
     const left = matchWidth ? r.left : r.right - m.offsetWidth;
     m.style.left = `${Math.max(8, Math.min(left, innerWidth - m.offsetWidth - 8))}px`;
-    (m.querySelector('button') as HTMLButtonElement | null)?.focus();
-  }
-  menuEl = m;
+  };
+
+  draw();
 }
 
 async function saveEntry(conn: Conn, id: string, patch: Record<string, unknown>) {
@@ -992,7 +1141,8 @@ async function saveFolder(body: Record<string, unknown>): Promise<string | null>
 
 // Hộp nhập chữ thay cho prompt() của trình duyệt: mở lên là chọn sẵn toàn bộ chữ để gõ đè ngay.
 // Enter = Lưu, Esc / Huỷ / chạm ra ngoài = null.
-function askText(label: string, value = ''): Promise<string | null> {
+// type: ô chọn ngày / giờ của trình duyệt khi cần.
+function askText(label: string, value = '', type: 'text' | 'date' | 'datetime-local' = 'text'): Promise<string | null> {
   return new Promise((done) => {
     closeMenu();
     const dlg = document.createElement('dialog');
@@ -1000,7 +1150,7 @@ function askText(label: string, value = ''): Promise<string | null> {
     const form = document.createElement('form');
     form.method = 'dialog';
     const title = Object.assign(document.createElement('label'), { className: 'ask-text-label', textContent: label });
-    const input = Object.assign(document.createElement('input'), { type: 'text', value, autocomplete: 'off', spellcheck: false });
+    const input = Object.assign(document.createElement('input'), { type, value, autocomplete: 'off', spellcheck: false });
     input.id = 'askTextInput';
     title.htmlFor = input.id;
     const row = Object.assign(document.createElement('div'), { className: 'ask-text-actions' });
@@ -1024,6 +1174,7 @@ function askText(label: string, value = ''): Promise<string | null> {
     document.body.append(dlg);
     dlg.showModal();
     input.focus();
+    if (type !== 'text') return;
     input.select();
     input.setSelectionRange(0, input.value.length);
   });
@@ -1034,6 +1185,27 @@ async function newFolder(): Promise<string | null> {
   return name ? saveFolder({ name }) : null;
 }
 
+// Menu con "chuyển vào thư mục". cur: thư mục hiện tại; undefined = nhiều session, không biết.
+function folderMenu(label: string, move: (id: string | null) => unknown, cur?: string | null): MenuItem {
+  return {
+    label,
+    icon: 'folder',
+    value: cur ? state.library.folders[cur]?.name : undefined,
+    items: () => [
+      ...liveFolders().map(([id, f]) => ({ label: f.name, on: cur === id, run: () => move(id) })),
+      {
+        label: 'Thư mục mới…',
+        icon: 'folderPlus' as const,
+        run: async () => {
+          const id = await newFolder();
+          if (id) await move(id);
+        },
+      },
+      ...(cur === null ? [] : [{ label: 'Bỏ khỏi thư mục', icon: 'close' as const, run: () => move(null) }]),
+    ],
+  };
+}
+
 function openSessionMenu(conn: Conn, s: SessionSummary, anchor: HTMLElement) {
   showMenu(anchor, sessionMenuItems(conn, s), titleOf(conn, s));
 }
@@ -1041,9 +1213,10 @@ function openSessionMenu(conn: Conn, s: SessionSummary, anchor: HTMLElement) {
 function sessionMenuItems(conn: Conn, s: SessionSummary): MenuItem[] {
   const e = entryOf(conn, s.id);
   const items: MenuItem[] = [
-    { label: e?.pinned ? 'Bỏ ghim' : 'Ghim', run: () => saveEntry(conn, s.id, { pinned: !e?.pinned }) },
+    { label: e?.pinned ? 'Bỏ ghim' : 'Ghim', icon: 'pin', run: () => saveEntry(conn, s.id, { pinned: !e?.pinned }) },
     {
       label: 'Đổi tên…',
+      icon: 'edit',
       run: async () => {
         const t = await askText('Tên hiển thị (để trống để dùng tên gốc)', e?.title ?? s.title);
         if (t !== null) void saveEntry(conn, s.id, { title: t.trim() === s.title ? '' : t });
@@ -1051,23 +1224,15 @@ function sessionMenuItems(conn: Conn, s: SessionSummary): MenuItem[] {
     },
     {
       label: 'Nhãn…',
+      icon: 'tag',
       run: async () => {
         const t = await askText('Nhãn, cách nhau bằng dấu phẩy', (e?.tags ?? []).join(', '));
         if (t !== null) void saveEntry(conn, s.id, { tags: t.split(',').map((x) => x.trim().replace(/^#/, '')).filter(Boolean) });
       },
     },
-    'Chuyển vào thư mục',
+    folderMenu('Thư mục', (id) => saveEntry(conn, s.id, { folder: id }), e?.folder ?? null),
   ];
-  for (const [id, f] of liveFolders()) items.push({ label: f.name, on: e?.folder === id, run: () => saveEntry(conn, s.id, { folder: id }) });
-  items.push({
-    label: '＋ Thư mục mới…',
-    run: async () => {
-      const id = await newFolder();
-      if (id) await saveEntry(conn, s.id, { folder: id });
-    },
-  });
-  if (e?.folder) items.push({ label: 'Bỏ khỏi thư mục', run: () => saveEntry(conn, s.id, { folder: null }) });
-  items.push({ label: 'Xoá session…', danger: true, run: () => void confirmDelete([{ conn, s }], `session "${titleOf(conn, s)}"`) });
+  items.push({ label: 'Xoá session…', icon: 'trash', danger: true, run: () => void confirmDelete([{ conn, s }], `session "${titleOf(conn, s)}"`) });
   return items;
 }
 
@@ -1101,8 +1266,12 @@ async function confirmDelete(items: Item[], what: string): Promise<boolean> {
   const running = items.filter(({ s }) => s.live).length;
   const elsewhere = items.filter(({ s }) => s.elsewhere).length;
   if (running) notes.push(`${running} session đang chạy sẽ bị dừng.`);
-  if (elsewhere) notes.push(`${elsewhere} session có thể đang mở ở nơi khác (Claude desktop, CLI).`);
-  const where = `Lịch sử chat chuyển vào Thùng rác của máy ${machines.join(', ')}, khôi phục được từ đó.`;
+  if (elsewhere) notes.push(`${elsewhere} session có thể đang mở ở nơi khác (app Claude, Codex hoặc CLI).`);
+  const gpt = items.filter(({ s }) => s.provider === 'codex').length;
+  const where = [
+    gpt < items.length ? `Lịch sử chat chuyển vào Thùng rác của máy ${machines.join(', ')}, khôi phục được từ đó.` : '',
+    gpt ? `${gpt} session ChatGPT chuyển vào mục lưu trữ của Codex, khôi phục được trong app Codex.` : '',
+  ].filter(Boolean).join('\n');
   if (!confirm([`Xoá ${what}?`, where, ...notes].join('\n\n'))) return false;
   const failed: string[] = [];
   for (const conn of state.conns) {
@@ -1116,6 +1285,7 @@ async function confirmDelete(items: Item[], what: string): Promise<boolean> {
         conn.sessions = conn.sessions.filter((s) => !gone.has(s.id));
         for (const id of gone) selected.delete(libKey(conn, id));
         if (state.current?.conn === conn && gone.has(state.current.id)) openNewDraft();
+        for (const id of gone) dropDraft(`${conn.machine.name}/${id}`);
       } catch (err) {
         failed.push(`${conn.machine.name}: ${(err as Error).message}`);
       }
@@ -1140,12 +1310,13 @@ function newSessionIn(conn: Conn | null, cwd: string, scratch = false) {
 // Nút ⋯ của nhóm dự án (chế độ xem Dự án) và nhóm thư mục làm việc (chế độ xem Máy).
 function openGroupMenu(anchor: HTMLElement, name: string, items: Item[], projectKey: string, here?: { conn: Conn; cwd: string }, scratch = false) {
   const menu: MenuItem[] = [];
-  if (here) menu.push({ label: 'Session mới ở đây', sub: `Máy ${here.conn.machine.name}: ${here.cwd}`, run: () => newSessionIn(here.conn, here.cwd) });
-  if (scratch) menu.push({ label: 'Session tự do mới', run: () => newSessionIn(null, '', true) });
+  if (here) menu.push({ label: 'Session mới ở đây', icon: 'plus', sub: `Máy ${here.conn.machine.name}: ${here.cwd}`, run: () => newSessionIn(here.conn, here.cwd) });
+  if (scratch) menu.push({ label: 'Session tự do mới', icon: 'plus', run: () => newSessionIn(null, '', true) });
   if (projectKey !== '?') {
     const cur = state.library.projects?.[projectKey]?.name;
     menu.push({
       label: 'Đổi tên dự án…',
+      icon: 'edit',
       run: async () => {
         const t = await askText('Tên hiển thị của dự án (để trống để dùng tên thư mục)', cur ?? name);
         if (t !== null) void saveProject(projectKey, t.trim());
@@ -1154,20 +1325,17 @@ function openGroupMenu(anchor: HTMLElement, name: string, items: Item[], project
   }
   // Gộp nhóm thư mục này vào một dự án tự tạo (thêm thư mục gốc), hoặc tạo dự án mới từ nó.
   if (projectKey !== '?' && projectKey !== 'scratch') {
-    menu.push('Đưa vào dự án');
-    for (const [id, p] of liveProjects()) menu.push({ label: p.name, run: () => void addRootsToProject(id, items) });
-    menu.push({ label: '＋ Dự án mới từ nhóm này…', run: () => openProjectDialog(null, groupRoots(items)) });
+    menu.push({
+      label: 'Đưa vào dự án',
+      icon: 'grid',
+      items: () => [
+        ...liveProjects().map(([id, p]) => ({ label: p.name, run: () => void addRootsToProject(id, items) })),
+        { label: 'Dự án mới từ nhóm này…', icon: 'plus', run: () => openProjectDialog(null, groupRoots(items)) },
+      ],
+    });
   }
-  menu.push('Chuyển cả nhóm vào thư mục');
-  for (const [id, f] of liveFolders()) menu.push({ label: f.name, run: () => saveEntries(items, { folder: id }) });
-  menu.push({
-    label: '＋ Thư mục mới…',
-    run: async () => {
-      const id = await newFolder();
-      if (id) await saveEntries(items, { folder: id });
-    },
-  });
-  menu.push({ label: `Xoá ${items.length} session…`, danger: true, run: () => void confirmDelete(items, `${items.length} session trong "${name}"`) });
+  menu.push(folderMenu('Chuyển cả nhóm vào thư mục', (id) => saveEntries(items, { folder: id })));
+  menu.push({ label: `Xoá ${items.length} session…`, icon: 'trash', danger: true, run: () => void confirmDelete(items, `${items.length} session trong "${name}"`) });
   showMenu(anchor, menu, name);
 }
 
@@ -1190,13 +1358,13 @@ function openTopMenu(anchor: HTMLElement) {
   if (!cur || !s) return;
   const items: MenuItem[] = [];
   if (s.live) {
-    items.push('Tiến trình');
     if (s.state !== 'idle')
-      items.push({ label: 'Dừng lượt đang chạy', run: () => void api(cur.conn, `/api/sessions/${cur.id}/interrupt`, { body: {} }) });
-    items.push({ label: 'Đóng tiến trình (giữ lịch sử)', run: () => void api(cur.conn, `/api/sessions/${cur.id}/close`, { body: {} }) });
-    items.push('Sắp xếp');
+      items.push({ label: 'Dừng lượt đang chạy', icon: 'stop', run: () => void api(cur.conn, `/api/sessions/${cur.id}/interrupt`, { body: {} }) });
+    items.push({ label: 'Đóng tiến trình', icon: 'power', sub: 'lịch sử vẫn giữ', run: () => void api(cur.conn, `/api/sessions/${cur.id}/close`, { body: {} }) });
   }
-  items.push(...sessionMenuItems(cur.conn, s));
+  if (s.provider !== 'codex') items.push({ label: 'MCP server…', icon: 'plug', sub: 'trạng thái, kết nối lại, tắt / bật', run: () => void openMcpPanel(anchor) });
+  items.push({ label: 'Sprite & FX', icon: 'table', sub: 'Mở sprite sheet hoặc GIF để sửa và góp ý', run: pickSprite });
+  items.push('Sắp xếp', ...sessionMenuItems(cur.conn, s));
   showMenu(anchor, items, titleOf(cur.conn, s));
 }
 
@@ -1245,7 +1413,7 @@ function renderSync() {
   el.className = 'sync ' + state.sync;
 }
 
-// ---------- Hạn mức Claude (cửa sổ 5 giờ, 7 ngày) và tự đánh thức, đầu cột trái ----------
+// ---------- Hạn mức Claude và ChatGPT (cửa sổ 5 giờ, 7 ngày) và tự đánh thức, đầu cột trái ----------
 
 interface UsageGroup {
   usage: UsageInfo;
@@ -1253,12 +1421,20 @@ interface UsageGroup {
   machines: string[];
 }
 
-// Các máy đăng nhập cùng tài khoản cho cùng số liệu: gộp lại, lấy số mới nhất.
-function usageGroups(): UsageGroup[] {
+const usageOf = (c: Conn, provider: Provider) => (provider === 'codex' ? (c.codex?.available ? c.codex.usage : undefined) : c.usage);
+function setUsage(c: Conn, provider: Provider, u: UsageInfo) {
+  if (provider === 'claude') c.usage = u;
+  else if (c.codex) c.codex = { ...c.codex, usage: u };
+}
+
+// Các máy đăng nhập cùng tài khoản cho cùng số liệu: gộp lại, lấy số mới nhất. Claude trước, ChatGPT sau.
+const usageGroups = (): UsageGroup[] => [...providerGroups('claude'), ...providerGroups('codex')];
+function providerGroups(provider: Provider): UsageGroup[] {
   const groups = new Map<string, UsageGroup>();
   for (const c of state.conns) {
-    const u = c.usage;
-    if (!u || !u.enabled) continue;
+    const u = usageOf(c, provider);
+    // ChatGPT vẫn có số khi tắt tự đánh thức; Claude thì không.
+    if (!u || u.phase === 'off') continue;
     const key = u.account ?? c.machine.name;
     const g = groups.get(key);
     if (!g) groups.set(key, { usage: u, conn: c, machines: [c.machine.name] });
@@ -1291,7 +1467,7 @@ function fiveHourNote(u: UsageInfo): string {
     case 'quiet':
       return `giờ nghỉ · mở lúc ${u.schedule?.pokeAt ?? (u.nextPokeAt ? clock(u.nextPokeAt) : '?')}`;
     case 'idle':
-      return 'cửa sổ trống · đang mở lại';
+      return u.nextPokeAt ? 'cửa sổ trống · đang mở lại' : 'cửa sổ trống';
     case 'unknown':
       return u.error ?? 'chưa đọc được số';
     default:
@@ -1303,13 +1479,19 @@ function weekNote(u: UsageInfo): string {
   return u.weeklyResetsAt && u.weeklyResetsAt > Date.now() ? `reset ${dayClock(u.weeklyResetsAt)}` : '';
 }
 
-function usageBar(label: string, pct: number | undefined, note: string, stale = false) {
+function usageBar(label: string, pct: number | undefined, note: string, stale = false, mark?: number) {
   const row = document.createElement('div');
   row.className = 'usage-row';
   const bar = document.createElement('span');
   bar.className = 'usage-bar';
   bar.dataset.level = stale ? '' : usageLevel(pct);
   bar.append(Object.assign(document.createElement('i'), { style: `width:${stale ? 0 : Math.min(100, pct ?? 0)}%` }));
+  // Vạch ngưỡng tự dừng (chỉ thanh 5h, khi đã bật tự dừng)
+  if (mark) {
+    const m = Object.assign(document.createElement('b'), { className: 'usage-mark', style: `left:${mark}%` });
+    m.title = `Tự dừng ở ${mark}%`;
+    bar.append(m);
+  }
   row.append(
     Object.assign(document.createElement('span'), { className: 'usage-label', textContent: label }),
     bar,
@@ -1322,29 +1504,189 @@ function usageBar(label: string, pct: number | undefined, note: string, stale = 
 // Hai thanh 5h / 7d. Cửa sổ đã hết thì % cũ không còn nghĩa, thanh để trống.
 function usageBars(u: UsageInfo) {
   const weekOver = !!u.weeklyResetsAt && u.weeklyResetsAt <= Date.now();
-  return [usageBar('5h', u.fiveHour, fiveHourNote(u), !windowOpen(u)), usageBar('7d', u.weekly, weekNote(u), weekOver)];
+  return [usageBar('5h', u.fiveHour, fiveHourNote(u), !windowOpen(u), u.autoPause?.threshold ?? undefined), usageBar('7d', u.weekly, weekNote(u), weekOver)];
+}
+
+// Tài khoản ChatGPT không có cửa sổ 5 giờ (hoặc agent bản cũ): chỉ hiện các thanh, không có tự đánh thức và tự dừng.
+function codexGroups(): { info: CodexInfo; conn: Conn; machines: string[] }[] {
+  const groups = new Map<string, { info: CodexInfo; conn: Conn; machines: string[] }>();
+  for (const c of state.conns) {
+    if (!c.codex?.available || c.codex.usage || !c.codex.windows.length) continue;
+    const g = groups.get(c.codex.email ?? c.machine.name);
+    if (!g) groups.set(c.codex.email ?? c.machine.name, { info: c.codex, conn: c, machines: [c.machine.name] });
+    else {
+      g.machines.push(c.machine.name);
+      if ((c.codex.fetchedAt ?? 0) > (g.info.fetchedAt ?? 0)) Object.assign(g, { info: c.codex, conn: c });
+    }
+  }
+  return [...groups.values()];
+}
+
+const codexBars = (i: CodexInfo) =>
+  i.windows.map((w) => {
+    const over = !!w.resetsAt && w.resetsAt <= Date.now();
+    const soon = !!w.resetsAt && w.resetsAt - Date.now() < 24 * 3600_000;
+    return usageBar(w.label, w.percent, over || !w.resetsAt ? '' : soon ? `reset ${clock(w.resetsAt)} · còn ${left(w.resetsAt)}` : `reset ${dayClock(w.resetsAt)}`, over);
+  });
+
+// Thẻ thu gọn: mỗi tài khoản một hàng, 5h và 7d cạnh nhau. Giờ reset đầy đủ nằm trong bảng chi tiết khi bấm vào thẻ.
+interface UsageCell {
+  label: string;
+  pct?: number;
+  short: string; // chữ ngắn cạnh %: thời gian còn lại, hoặc trạng thái khi cửa sổ không mở
+  note: string; // chữ đầy đủ, hiện khi rê chuột
+  stale?: boolean;
+  mark?: number;
+}
+
+function fiveHourShort(u: UsageInfo): string {
+  switch (u.phase) {
+    case 'active':
+      return u.resetsAt ? left(u.resetsAt) : '';
+    case 'blocked':
+      return u.nextPokeAt ? left(u.nextPokeAt) : 'cạn'; // tô đỏ bằng CSS
+    case 'quiet': {
+      const at = u.schedule?.pokeAt ?? (u.nextPokeAt ? clock(u.nextPokeAt) : '');
+      return at ? `mở ${at}` : 'giờ nghỉ';
+    }
+    case 'idle':
+      return u.nextPokeAt ? 'chờ mở' : 'trống';
+    case 'unknown':
+      return u.error ? 'lỗi' : 'chưa có số';
+    default:
+      return '';
+  }
+}
+
+function usageCells(u: UsageInfo): UsageCell[] {
+  const weekOpen = !!u.weeklyResetsAt && u.weeklyResetsAt > Date.now();
+  return [
+    { label: '5h', pct: u.fiveHour, short: fiveHourShort(u), note: fiveHourNote(u), stale: !windowOpen(u), mark: u.autoPause?.threshold ?? undefined },
+    { label: '7d', pct: u.weekly, short: weekOpen ? left(u.weeklyResetsAt!) : '', note: weekNote(u), stale: !!u.weeklyResetsAt && !weekOpen },
+  ];
+}
+
+const codexCells = (i: CodexInfo): UsageCell[] =>
+  i.windows.map((w) => {
+    const open = !!w.resetsAt && w.resetsAt > Date.now();
+    return { label: w.label, pct: w.percent, short: open ? left(w.resetsAt!) : '', note: open ? `reset ${dayClock(w.resetsAt!)}` : '', stale: !!w.resetsAt && !open };
+  });
+
+function usageLine(name: string, machines: string, cells: UsageCell[], phase = '') {
+  const row = document.createElement('div');
+  row.className = 'usage-line';
+  row.dataset.phase = phase;
+  const who = Object.assign(document.createElement('span'), { className: 'usage-who', textContent: name });
+  if (machines) who.append(Object.assign(document.createElement('small'), { textContent: machines }));
+  row.append(who);
+  for (const c of cells) {
+    const cell = usageBar(c.label, c.pct, c.short, c.stale, c.mark);
+    cell.className = 'usage-cell';
+    cell.title = [c.label, c.note].filter(Boolean).join(' · ');
+    row.append(cell);
+  }
+  return row;
 }
 
 function renderUsage() {
   const card = $('usageCard');
   const groups = usageGroups();
-  card.hidden = groups.length === 0;
+  const gpt = codexGroups();
+  card.hidden = groups.length + gpt.length === 0;
   card.replaceChildren();
   for (const g of groups) {
-    const box = document.createElement('div');
-    box.className = 'usage-group';
-    box.dataset.phase = g.usage.phase;
-    box.append(
-      Object.assign(document.createElement('div'), {
-        className: 'usage-who',
-        textContent: groups.length > 1 ? `Claude · ${g.machines.join(', ')}` : 'Claude',
-      }),
-    );
-    box.append(...usageBars(g.usage));
-    card.append(box);
+    const many = groups.filter((x) => x.usage.provider === g.usage.provider).length > 1;
+    card.append(usageLine(BOT[g.usage.provider], many ? g.machines.join(', ') : '', usageCells(g.usage), g.usage.phase));
   }
-  card.title = 'Hạn mức Claude · bấm để xem chi tiết';
+  for (const g of gpt) {
+    card.append(usageLine('ChatGPT', gpt.length > 1 ? g.machines.join(', ') : '', codexCells(g.info)));
+  }
+  card.title = 'Hạn mức · bấm để xem chi tiết';
   if (usageBox?.isConnected) usagePanelContent(usageBox);
+  renderPauseBar();
+}
+
+// ---------- Tự dừng khi hạn mức 5 giờ chạm ngưỡng (src/autopause.ts) ----------
+
+// Tình trạng tự dừng của một session trên máy của nó: blocked = đang chạm ngưỡng và session chưa được mở vượt.
+function pauseState(conn: Conn, id: string) {
+  const a = usageOf(conn, id ? providerOf(conn, id) : draftProvider(conn))?.autoPause;
+  if (!a?.hit) return { blocked: false, over: false, a };
+  const over = !!id && a.overrides.includes(id);
+  return { blocked: !over, over, a };
+}
+
+function pauseText(conn: Conn, provider: Provider) {
+  const u = usageOf(conn, provider);
+  return `Hạn mức 5 giờ của ${BOT[provider]} đã dùng ${Math.round(u?.fiveHour ?? 0)}%, chạm ngưỡng tự dừng ${u?.autoPause?.threshold}%` + (u?.resetsAt ? ` (reset ${clock(u.resetsAt)})` : '');
+}
+
+// Hỏi trước khi cho session chạy vượt ngưỡng. Trả true nếu người dùng đồng ý.
+const confirmOverLimit = (conn: Conn, provider: Provider = 'claude') =>
+  confirm(`${pauseText(conn, provider)}.\n\nMở chạy vượt giới hạn cho session này? Quyền này giữ tới khi cửa sổ 5 giờ reset.`);
+
+function renderPauseBar() {
+  const bar = $('pauseBar');
+  const cur = state.current;
+  const p = cur ? pauseState(cur.conn, cur.id) : undefined;
+  bar.hidden = !cur || !p?.a?.hit;
+  if (bar.hidden || !cur || !p) return;
+  const provider = curProvider();
+  const why = pauseText(cur.conn, provider);
+  bar.classList.toggle('over', p.over);
+  bar.replaceChildren(
+    Object.assign(document.createElement('span'), {
+      textContent: p.over
+        ? `Đang chạy vượt giới hạn: ${why}.`
+        : cur.id
+          ? `Đã tự dừng: ${why}.`
+          : `${why}. Session mới sẽ cần chạy vượt giới hạn.`,
+    }),
+  );
+  if (!cur.id) return;
+  const conn = cur.conn;
+  const id = cur.id;
+  bar.append(
+    button(p.over ? 'Tắt vượt giới hạn' : 'Chạy vượt giới hạn', p.over ? 'ghost-btn' : 'primary-btn', async () => {
+      if (!p.over && !confirmOverLimit(conn, provider)) return;
+      try {
+        setUsage(conn, provider, await api<UsageInfo>(conn, `/api/sessions/${id}/overlimit`, { body: { on: !p.over } }));
+        renderPauseBar();
+      } catch (err) {
+        showToast('Không đổi được', (err as Error).message, () => {});
+      }
+    }),
+  );
+}
+
+// Đặt ngưỡng tự dừng cho mọi máy đang nối (các máy dùng chung tài khoản). null = tắt.
+async function setPauseThreshold(provider: Provider, threshold: number | null) {
+  // Chỉ gửi cho máy đã có bộ tự dừng của bên này: agent bản cũ không hiểu provider, sẽ đổi nhầm ngưỡng của Claude.
+  const conns = state.conns.filter((c) => c.ok && c.base !== null && (provider === 'claude' || usageOf(c, provider)?.autoPause));
+  const errors: string[] = [];
+  await Promise.all(
+    conns.map((c) =>
+      api<UsageInfo>(c, '/api/autopause', { body: { threshold, provider: provider === 'codex' ? provider : undefined } })
+        .then((u) => setUsage(c, provider, u))
+        .catch((err) => errors.push(`${c.machine.name}: ${(err as Error).message}`)),
+    ),
+  );
+  renderUsage();
+  if (errors.length) showToast('Chưa đặt được ngưỡng tự dừng', errors.join('\n'), () => {});
+}
+
+function pauseThresholdItem(provider: Provider): MenuItem {
+  const cur = state.conns.map((c) => usageOf(c, provider)?.autoPause).find(Boolean)?.threshold;
+  return {
+    label: `Tự dừng session ${BOT[provider]}`,
+    icon: 'gauge',
+    sub: `khi hạn mức 5 giờ của ${BOT[provider]} chạm % này, mọi máy`,
+    wide: true,
+    seg: [
+      { label: 'Tắt', on: cur === null, run: () => setPauseThreshold(provider, null) },
+      ...[70, 80, 85, 90, 95].map((t) => ({ label: `${t}%`, title: t === 90 ? '90% (mặc định)' : undefined, on: cur === t, run: () => setPauseThreshold(provider, t) })),
+    ],
+  };
 }
 
 let usageBox: HTMLElement | null = null;
@@ -1352,7 +1694,8 @@ let usageBox: HTMLElement | null = null;
 function usagePanelContent(box: HTMLElement) {
   box.replaceChildren();
   const groups = usageGroups();
-  if (!groups.length) {
+  const gpt = codexGroups();
+  if (!groups.length && !gpt.length) {
     box.textContent = 'Chưa có số liệu.';
     return;
   }
@@ -1367,10 +1710,13 @@ function usagePanelContent(box: HTMLElement) {
       r.append(Object.assign(document.createElement('span'), { textContent: k }), Object.assign(document.createElement('span'), { textContent: v }));
       sec.append(r);
     };
+    const isCodex = u.provider === 'codex';
+    if (groups.length + gpt.length > 1) sec.append(Object.assign(document.createElement('div'), { className: 'usage-who', textContent: BOT[u.provider] }));
     sec.append(...usageBars(u));
-    if (u.email) line('Tài khoản', u.email);
+    if (u.email) line('Tài khoản', [u.email, isCodex && g.conn.codex?.plan].filter(Boolean).join(' · '));
     line('Máy theo dõi', g.machines.join(', '));
-    if (u.schedule)
+    if (!u.enabled) line('Tự đánh thức', 'tắt');
+    else if (u.schedule)
       line(
         'Mốc neo',
         `reset ${u.schedule.resetAt} mỗi ngày · poke ${u.schedule.pokeAt} · nghỉ ${u.schedule.quietFrom}–${u.schedule.pokeAt}${u.schedule.quietNow ? ' (đang nghỉ)' : ''}`,
@@ -1380,6 +1726,13 @@ function usagePanelContent(box: HTMLElement) {
     if (u.lastPoke) line('Poke gần nhất', `${dayClock(u.lastPoke.at)}${u.lastPoke.ok ? '' : ' · lỗi'}`);
     if (u.fetchedAt) line('Cập nhật số', `${clock(u.fetchedAt)} (máy ${g.conn.machine.name})`);
     if (u.error) line('Lỗi', u.error);
+    if (u.autoPause)
+      line(
+        'Tự dừng',
+        u.autoPause.threshold === null
+          ? 'tắt'
+          : `khi 5 giờ chạm ${u.autoPause.threshold}%${u.autoPause.hit ? ` · đang dừng${u.autoPause.overrides.length ? `, ${u.autoPause.overrides.length} session chạy vượt` : ''}` : ''}`,
+      );
     const row = document.createElement('div');
     row.className = 'usage-actions';
     // Probe lúc cửa sổ đã hết chính là mở cửa sổ mới, nên chỉ cho "Làm mới" khi cửa sổ đang mở.
@@ -1388,7 +1741,37 @@ function usagePanelContent(box: HTMLElement) {
       b.disabled = true;
       b.textContent = 'Đang gọi…';
       try {
-        g.conn.usage = await api<UsageInfo>(g.conn, '/api/usage', { body: { action } });
+        // Mở cửa sổ ChatGPT phải chờ model trả lời rồi đọc lại hạn mức.
+        if (isCodex) g.conn.codex = (await api<{ codex: CodexInfo }>(g.conn, '/api/codex', { body: { action }, timeout: 150_000 })).codex;
+        else g.conn.usage = await api<UsageInfo>(g.conn, '/api/usage', { body: { action } });
+        renderUsage();
+      } catch (err) {
+        b.disabled = false;
+        b.textContent = (err as Error).message;
+      }
+    });
+    row.append(b);
+    sec.append(row);
+    box.append(sec);
+  }
+  for (const g of gpt) {
+    const sec = Object.assign(document.createElement('div'), { className: 'usage-group usage-detail' });
+    const line = (k: string, v: string) => {
+      const r = Object.assign(document.createElement('div'), { className: 'usage-kv' });
+      r.append(Object.assign(document.createElement('span'), { textContent: k }), Object.assign(document.createElement('span'), { textContent: v }));
+      sec.append(r);
+    };
+    sec.append(Object.assign(document.createElement('div'), { className: 'usage-who', textContent: 'ChatGPT' }), ...codexBars(g.info));
+    if (g.info.email) line('Tài khoản', [g.info.email, g.info.plan].filter(Boolean).join(' · '));
+    line('Máy theo dõi', g.machines.join(', '));
+    if (g.info.fetchedAt) line('Cập nhật số', `${clock(g.info.fetchedAt)} (máy ${g.conn.machine.name})`);
+    if (g.info.error) line('Lỗi', g.info.error);
+    const row = Object.assign(document.createElement('div'), { className: 'usage-actions' });
+    const b = button('Làm mới', 'ghost-btn', async () => {
+      b.disabled = true;
+      b.textContent = 'Đang gọi…';
+      try {
+        g.conn.codex = (await api<{ codex: CodexInfo }>(g.conn, '/api/codex', { body: {} })).codex;
         renderUsage();
       } catch (err) {
         b.disabled = false;
@@ -1407,7 +1790,7 @@ function openUsagePanel() {
   box.className = 'usage-panel';
   usageBox = box;
   usagePanelContent(box);
-  showPanel(card, 'Hạn mức Claude', box);
+  showPanel(card, 'Hạn mức', box);
   // showPanel đặt bảng phía trên nút; thẻ nằm đầu cột trái nên đặt xuống dưới.
   if (menuEl && !menuEl.classList.contains('sheet')) {
     const r = card.getBoundingClientRect();
@@ -1424,7 +1807,7 @@ function renderHeader() {
   const s = current();
   const conn = state.current?.conn;
   $('title').textContent = s && conn ? titleOf(conn, s) : isDraft() ? 'Session mới' : state.current ? 'Session' : 'Chọn một session';
-  $('subtitle').textContent = s && conn ? [`Máy ${conn.machine.name}`, s.cwd, s.gitBranch].filter(Boolean).join(' · ') : '';
+  $('subtitle').textContent = s && conn ? [`Máy ${conn.machine.name}`, s.provider === 'codex' && 'ChatGPT', s.cwd, s.gitBranch].filter(Boolean).join(' · ') : '';
   const act = s && conn ? activityOf(conn, s) : '';
   const badge = $('statusBadge');
   badge.hidden = !act;
@@ -1434,6 +1817,7 @@ function renderHeader() {
   if (since) badge.append(sinceEl(since));
   $('warn').hidden = !s?.elsewhere;
   $('composer').hidden = !state.current;
+  renderQuick();
   $('closeBtn').hidden = !s?.live;
   $('topMoreBtn').hidden = !s;
   $('mode').hidden = !s;
@@ -1458,6 +1842,8 @@ type ToolResult = Extract<Block, { type: 'tool_result' }>;
 
 // Địa chỉ ảnh/tệp nằm trên agent của máy chạy session (có thể là máy khác).
 const mediaUrl = (u: string) => (/^(blob|data):/.test(u) ? u : (state.current?.conn.base ?? '') + u);
+// Link tải về: thêm ?download=1 để agent trả header attachment (thuộc tính download không đủ khi tệp ở máy khác / PWA).
+const downloadUrl = (u: string) => (/^(blob|data):/.test(u) ? u : mediaUrl(u) + (u.includes('?') ? '&' : '?') + 'download=1');
 
 type ToolUse = Extract<Block, { type: 'tool_use' }>;
 
@@ -1576,6 +1962,28 @@ function renderMessages() {
     desired.push(node.el);
   }
   for (const id of msgNodes.keys()) if (!keep.has(id)) msgNodes.delete(id);
+  // Model tự chọn: một dòng nhỏ ngay dưới tin đầu.
+  const note = routeNote();
+  if (note && units[0]?.kind === 'user') desired.splice(1, 0, note);
+
+  // Lệnh terminal chưa gửi cho Claude: nằm cuối khung chat tới khi gửi tin kế tiếp.
+  for (const r of state.shells) {
+    const key = `sh:${r.id}`;
+    const sig = JSON.stringify(r);
+    let node = shellNodes.get(key);
+    if (!node || node.sig !== sig) {
+      const el = shellCard(r, r);
+      // Đang chạy: giữ khung output cuộn ở cuối như terminal.
+      const old = node?.el.querySelector('.shell-out');
+      const out = el.querySelector('.shell-out');
+      if (out && (!old || old.scrollHeight - old.scrollTop - old.clientHeight < 40)) requestAnimationFrame(() => (out.scrollTop = out.scrollHeight));
+      else if (out && old) requestAnimationFrame(() => (out.scrollTop = old.scrollTop));
+      node = { sig, el };
+      shellNodes.set(key, node);
+    }
+    desired.push(node.el);
+  }
+  for (const k of shellNodes.keys()) if (!state.shells.some((r) => `sh:${r.id}` === k)) shellNodes.delete(k);
 
   if (state.streaming) {
     const el = document.createElement('div');
@@ -1587,7 +1995,7 @@ function renderMessages() {
     const el = document.createElement('div');
     el.className = 'typing';
     el.id = 'streaming';
-    el.textContent = 'Claude đang làm…';
+    el.textContent = meta.route?.state === 'picking' ? 'Đang chọn model…' : `${BOT[curProvider()]} đang làm…`;
     const since = turnStart();
     if (since) el.append(sinceEl(since, ' ', 'since typing-time'));
     desired.push(el);
@@ -1617,12 +2025,102 @@ function renderMessages() {
   if (atBottom) chat.scrollTop = chat.scrollHeight;
 }
 
+// ---------- Lệnh terminal: gõ "!lệnh" để chạy trong thư mục của session (như chế độ bash của Claude Code) ----------
+
+const shellNodes = new Map<string, { sig: string; el: HTMLElement }>();
+const isShellText = (t: string) => /^!\s*\S/.test(t);
+
+async function runShell(conn: Conn, id: string, command: string) {
+  const input = $<HTMLTextAreaElement>('input');
+  const draftKey = composerKey;
+  input.value = '';
+  autosize();
+  renderShellHint();
+  try {
+    const { run } = await api<{ run: ShellRunInfo }>(conn, `/api/sessions/${id}/shell`, { body: { command } });
+    if (isCurrent(conn, id) && !state.shells.some((r) => r.id === run.id)) {
+      state.shells.push(run);
+      renderMessages();
+    }
+    $('chat').scrollTop = $('chat').scrollHeight;
+  } catch (err) {
+    returnToDraft(draftKey, '!' + command);
+    if (!isCurrent(conn, id)) return;
+    state.lastResult = { ok: false, error: (err as Error).message };
+    renderMessages();
+  }
+}
+
+// Thẻ một lệnh. run: lệnh chưa gửi (có trạng thái, nút dừng / bỏ); không có thì là lệnh đã nằm trong lịch sử.
+function shellCard(b: { command: string; output: string }, run?: ShellRunInfo): HTMLElement {
+  const running = !!run && run.endedAt === undefined;
+  const failed = !!run && !running && (run.exitCode !== 0 || !!run.error);
+  const card = document.createElement(run ? 'div' : 'details');
+  card.className = 'shell-card' + (running ? ' running' : '') + (failed ? ' err' : '') + (run ? ' pending' : '');
+  const head = document.createElement(run ? 'div' : 'summary');
+  head.className = 'shell-head';
+  head.append(
+    Object.assign(document.createElement('span'), { className: 'shell-prompt', textContent: '$', ariaHidden: 'true' }),
+    Object.assign(document.createElement('code'), { className: 'shell-cmd', textContent: b.command || '(lệnh)', title: b.command }),
+  );
+  if (run) {
+    const st = document.createElement('span');
+    st.className = 'shell-status';
+    if (running) st.append(sinceEl(run.startedAt, 'đang chạy · '));
+    else
+      st.textContent = run.killed
+        ? 'đã dừng'
+        : run.error
+          ? 'không chạy được'
+          : `${run.exitCode === 0 ? '✓' : `exit ${run.exitCode}`} · ${fmtDuration((run.endedAt ?? run.startedAt) - run.startedAt)}`;
+    head.append(st);
+    const conn = state.current?.conn;
+    if (conn) {
+      if (running)
+        head.append(button('Dừng', 'shell-btn', () => void api(conn, `/api/shell/${run.id}/kill`, { body: {} }).catch((e) => alert(e.message))));
+      const x = button('×', 'shell-btn shell-x', () => void api(conn, `/api/shell/${run.id}/drop`, { body: {} }).catch((e) => alert(e.message)));
+      x.title = running ? 'Dừng và bỏ, không gửi cho Claude' : 'Bỏ, không gửi cho Claude';
+      x.setAttribute('aria-label', x.title);
+      head.append(x);
+    }
+  }
+  card.append(head);
+  const text = run?.error ? `${b.output}\n${run.error}`.trim() : b.output;
+  if (text || run) {
+    const out = Object.assign(document.createElement('pre'), { className: 'shell-out', textContent: text || (running ? '' : '(không có output)') });
+    card.append(out);
+  }
+  if (run)
+    card.append(
+      Object.assign(document.createElement('div'), {
+        className: 'shell-note',
+        textContent: `${run.shell} · ${run.cwd}${running ? '' : ' · gửi kèm tin kế tiếp cho Claude'}${run.truncated ? ' · output dài, đã bỏ bớt khúc giữa' : ''}`,
+      }),
+    );
+  return card;
+}
+
+// Gõ "!" đầu tin: khung nhập đổi màu và báo lệnh sẽ chạy ở đâu.
+function renderShellHint() {
+  const t = $<HTMLTextAreaElement>('input');
+  const on = t.value.startsWith('!');
+  $('composerBox').classList.toggle('shell-mode', on);
+  const hint = $('shellHint');
+  hint.hidden = !on;
+  if (!on) return;
+  const s = current();
+  hint.textContent = state.current?.id
+    ? `Chạy lệnh terminal ở ${s?.cwd ?? 'thư mục của session'} trên máy ${state.current.conn.machine.name}. Kết quả gửi kèm tin kế tiếp cho Claude.`
+    : 'Lệnh terminal chạy trong thư mục của một session: gửi tin đầu tiên trước.';
+}
+
 function renderUnit(u: Unit, results: Map<string, ToolResult>, live: boolean): HTMLElement {
   const wrap = document.createElement('div');
   wrap.className = 'msg';
   if (u.kind === 'user') {
     const m = u.msg;
     const text = m.blocks.filter((b) => b.type === 'text').map((b) => (b as any).text).join('\n');
+    for (const b of m.blocks) if (b.type === 'shell') wrap.append(shellCard({ command: b.command, output: b.output ?? '' }));
     const images = m.blocks.flatMap((b) => (b.type === 'image' ? [b.image] : []));
     if (images.length) wrap.append(thumbs(images.map((x) => ({ src: mediaUrl(x.url), caption: '' })), 'user-images'));
     if (text) {
@@ -1689,7 +2187,7 @@ function toolGroup(u: Extract<Unit, { kind: 'tools' }>, results: Map<string, Too
   head.setAttribute('aria-expanded', String(open));
   const errors = u.tools.filter((t) => results.get(t.id)?.isError).length;
   const pending = u.tools.find((t) => !results.get(t.id));
-  const chev = Object.assign(document.createElement('span'), { className: 'tgroup-chev', textContent: open ? '▾' : '▸' });
+  const chev = chevEl('tgroup-chev', open);
   const text = document.createElement('span');
   text.className = 'tgroup-text';
   const status = document.createElement('span');
@@ -1730,7 +2228,7 @@ function toolGroup(u: Extract<Unit, { kind: 'tools' }>, results: Map<string, Too
     } else openGroups.delete(u.key);
     body.hidden = !now;
     head.setAttribute('aria-expanded', String(now));
-    chev.textContent = now ? '▾' : '▸';
+    chev.classList.toggle('open', !!now);
   };
   box.append(head, body);
   return box;
@@ -1754,7 +2252,8 @@ function thumbs(items: { src: string; caption: string }[], cls = '') {
   return row;
 }
 
-// Tệp Claude gửi bằng SendUserFile: ảnh xem ngay, video phát ngay, HTML xem trong app hoặc mở trình duyệt, tệp khác tải về.
+// Tệp Claude gửi bằng SendUserFile: ảnh xem ngay, video phát ngay, HTML xem trong app hoặc mở trình duyệt,
+// CSV / TSV xem dạng bảng trong app, tệp khác tải về.
 function attachment(b: Extract<Block, { type: 'files' }>) {
   const box = document.createElement('div');
   box.className = 'attach';
@@ -1777,6 +2276,14 @@ function attachment(b: Extract<Block, { type: 'files' }>) {
       makeZoomable(img, () => openLightbox(gallery, i, img));
       row.append(img);
       if (!row.isConnected) box.append(row);
+      if (/\.(gif|png|webp|jpe?g)$/i.test(f.name)) {
+        const review = document.createElement('button');
+        review.className = 'ghost-btn';
+        review.type = 'button';
+        review.textContent = 'Sprite & FX · ' + f.name;
+        review.onclick = () => openSpriteReview(img.src, f.name, f.path);
+        box.append(review);
+      }
     } else if (f.kind === 'video') {
       const v = document.createElement('video');
       v.className = 'attach-video';
@@ -1788,12 +2295,15 @@ function attachment(b: Extract<Block, { type: 'files' }>) {
       box.append(v);
     } else if (f.kind === 'html') {
       box.append(htmlCard(f));
+    } else if (f.kind === 'csv') {
+      box.append(csvCard(f));
     } else {
       const a = document.createElement('a');
       a.className = 'attach-file';
-      a.href = mediaUrl(f.url);
+      a.href = downloadUrl(f.url);
       a.download = f.name;
-      a.textContent = `⇩ ${f.name}`;
+      a.innerHTML = svgIcon('down');
+      a.append(f.name);
       a.title = f.path;
       box.append(a);
     }
@@ -1812,7 +2322,7 @@ function htmlCard(f: FileRef) {
   view.title = `Xem trong ClaudeMon
 ${f.path}`;
   view.append(
-    Object.assign(document.createElement('span'), { className: 'html-card-icon', textContent: '</>', ariaHidden: 'true' }),
+    Object.assign(document.createElement('span'), { className: 'html-card-icon', innerHTML: svgIcon('code'), ariaHidden: 'true' }),
     Object.assign(document.createElement('span'), { className: 'html-card-name', textContent: f.name }),
     Object.assign(document.createElement('span'), { className: 'html-card-hint', textContent: 'Xem ở đây' }),
   );
@@ -1820,18 +2330,70 @@ ${f.path}`;
   const ext = document.createElement('button');
   ext.type = 'button';
   ext.className = 'html-card-btn';
-  ext.textContent = '↗';
+  ext.innerHTML = svgIcon('ext');
   ext.title = 'Mở bằng trình duyệt';
   ext.setAttribute('aria-label', 'Mở bằng trình duyệt');
   ext.onclick = () => openExternal(new URL(src, location.href).href, ext);
   const dl = document.createElement('a');
   dl.className = 'html-card-btn';
-  dl.href = src;
+  dl.href = downloadUrl(f.url);
   dl.download = f.name;
-  dl.textContent = '⇩';
+  dl.innerHTML = svgIcon('down');
   dl.title = 'Tải về';
   dl.setAttribute('aria-label', 'Tải về');
-  card.append(view, ext, dl);
+  const save = document.createElement('button');
+  save.type = 'button';
+  save.className = 'html-card-btn';
+  save.title = 'Lưu vào Tài liệu';
+  save.setAttribute('aria-label', save.title);
+  save.textContent = '＋';
+  save.onclick = async () => {
+    save.disabled = true;
+    try {
+      const response = await fetch(src);
+      if (!response.ok) throw new Error('Không đọc được HTML');
+      const form = new FormData();
+      form.set('title', f.name.replace(/\.html?$/i, ''));
+      form.set('file', await response.blob(), f.name);
+      const result = await fetch('/api/documents', { method: 'POST', body: form });
+      const data = await result.json();
+      if (!result.ok) throw new Error(data.error);
+      save.textContent = '✓';
+      save.title = 'Mở tài liệu đã lưu';
+      save.setAttribute('aria-label', save.title);
+      const open = () => { window.open('/documents#' + data.id, '_blank', 'noopener'); };
+      save.onclick = open;
+      showToast('Đã lưu vào Tài liệu', f.name, open);
+    } catch (e) { alert((e as Error).message); }
+    finally { save.disabled = false; }
+  };
+  card.append(view, save, ext, dl);
+  return card;
+}
+
+// Bảng CSV / TSV: bấm thẻ để xem dạng bảng (tìm, sắp xếp, xem từng dòng); nút bên cạnh tải về.
+function csvCard(f: FileRef) {
+  const card = document.createElement('div');
+  card.className = 'html-card';
+  const view = document.createElement('button');
+  view.type = 'button';
+  view.className = 'html-card-main';
+  view.title = `Xem bảng trong ClaudeMon
+${f.path}`;
+  view.append(
+    Object.assign(document.createElement('span'), { className: 'html-card-icon', innerHTML: svgIcon('table'), ariaHidden: 'true' }),
+    Object.assign(document.createElement('span'), { className: 'html-card-name', textContent: f.name }),
+    Object.assign(document.createElement('span'), { className: 'html-card-hint', textContent: 'Xem bảng' }),
+  );
+  view.onclick = () => openCsvViewer({ src: mediaUrl(f.url), download: downloadUrl(f.url), name: f.name, path: f.path }, view);
+  const dl = document.createElement('a');
+  dl.className = 'html-card-btn';
+  dl.href = downloadUrl(f.url);
+  dl.download = f.name;
+  dl.innerHTML = svgIcon('down');
+  dl.title = 'Tải về';
+  dl.setAttribute('aria-label', 'Tải về');
+  card.append(view, dl);
   return card;
 }
 
@@ -1900,12 +2462,22 @@ function updateBadge() {
 function permissionCard(conn: Conn, ask: PermissionAsk) {
   const card = document.createElement('div');
   card.className = 'ask';
+  // Dòng đầu: chấm chờ duyệt (cùng màu chấm trong danh sách) · tên tool, để nhận ra thẻ đang chặn session.
+  const kicker = document.createElement('div');
+  kicker.className = 'ask-kicker';
+  kicker.append(
+    Object.assign(document.createElement('span'), { className: 'state-dot requires_action' }),
+    'Chờ duyệt',
+    Object.assign(document.createElement('code'), { textContent: ask.toolName }),
+  );
   const h = document.createElement('h3');
-  h.textContent = ask.title ?? `Claude muốn dùng ${ask.toolName}`;
-  card.append(h);
+  h.textContent = ask.title ?? `${BOT[providerOf(conn, ask.sessionId)]} muốn dùng ${ask.toolName}`;
+  card.append(kicker, h);
   if (ask.description) card.append(Object.assign(document.createElement('p'), { textContent: ask.description }));
   const arg = toolArg(ask.input);
-  card.append(pre(arg && Object.keys(ask.input).length <= 2 ? arg : JSON.stringify(ask.input, null, 2)));
+  const cmd = pre(arg && Object.keys(ask.input).length <= 2 ? arg : JSON.stringify(ask.input, null, 2));
+  if (ask.toolName === 'Bash' && arg) cmd.classList.add('cmd');
+  card.append(cmd);
   const row = document.createElement('div');
   row.className = 'ask-row';
   row.append(button('Từ chối', 'ghost-btn', () => decide(conn, ask, { allow: false })));
@@ -1967,7 +2539,7 @@ function questionCard(conn: Conn, ask: PermissionAsk) {
   const head = () => {
     const h = document.createElement('div');
     h.className = 'qhead';
-    h.append(Object.assign(document.createElement('h3'), { textContent: review() ? 'Xem lại câu trả lời' : `Claude hỏi · câu ${st.step + 1}/${n}` }));
+    h.append(Object.assign(document.createElement('h3'), { textContent: review() ? 'Xem lại câu trả lời' : `${BOT[providerOf(conn, ask.sessionId)]} hỏi · câu ${st.step + 1}/${n}` }));
     if (n > 1) {
       const dots = document.createElement('div');
       dots.className = 'qsteps';
@@ -2115,6 +2687,30 @@ function button(text: string, cls: string, onClick: () => void) {
   return b;
 }
 
+// Icon nét (kiểu lucide, nét 1.5, cỡ đặt trong CSS qua .ico): một bộ duy nhất cho mọi nút, thay ký tự ⋯ ▸ ↗ ⇩.
+const ICON = {
+  more: '<circle cx="6" cy="12" r="1" fill="currentColor"/><circle cx="12" cy="12" r="1" fill="currentColor"/><circle cx="18" cy="12" r="1" fill="currentColor"/>',
+  chev: '<path d="M9.5 6.5l5.5 5.5-5.5 5.5"/>',
+  ext: '<path d="M14 5h5v5M19 5l-8 8"/><path d="M17 14v4a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 5 18V8.5A1.5 1.5 0 0 1 6.5 7H10"/>',
+  down: '<path d="M12 4v11M7 10.5l5 5 5-5M5 19.5h14"/>',
+  edit: '<path d="M14.5 5.5l4 4L9 19H5v-4z"/>',
+  code: '<path d="M9 8l-4 4 4 4M15 8l4 4-4 4"/>',
+  table: '<rect x="4" y="5" width="16" height="14" rx="1.5"/><path d="M4 10h16M4 14.5h16M10 5v14"/>',
+};
+const svgIcon = (k: keyof typeof ICON) => `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true">${ICON[k]}</svg>`;
+function iconButton(k: keyof typeof ICON, cls: string, onClick: () => void) {
+  const b = button('', cls, onClick);
+  b.innerHTML = svgIcon(k);
+  return b;
+}
+function chevEl(cls: string, open: boolean) {
+  const c = document.createElement('span');
+  c.className = cls + (open ? ' open' : '');
+  c.setAttribute('aria-hidden', 'true');
+  c.innerHTML = svgIcon('chev');
+  return c;
+}
+
 async function decide(
   conn: Conn,
   ask: PermissionAsk,
@@ -2136,10 +2732,12 @@ async function decide(
 
 async function loadMessages(conn: Conn, id: string) {
   try {
-    const data = await api<{ messages: ChatMessage[]; pending: PermissionAsk[]; meta?: SessionMeta }>(conn, `/api/sessions/${id}/messages`);
+    const data = await api<{ messages: ChatMessage[]; pending: PermissionAsk[]; meta?: SessionMeta; shells?: ShellRunInfo[] }>(conn, `/api/sessions/${id}/messages`);
     if (!isCurrent(conn, id)) return;
     state.messages = data.messages;
+    state.shells = data.shells ?? [];
     meta = data.meta ?? {};
+    adoptRoute();
     renderComposerMeta();
     for (const a of data.pending) state.asks.set(a.requestId, { ...a, machine: conn.machine.name });
     renderMessages();
@@ -2158,6 +2756,9 @@ function connByName(name: string) {
 // Hiện màn chat (điện thoại): thêm một mục lịch sử để nút quay lại của máy đưa về danh sách.
 function showChat(conn: Conn, id: string) {
   hideTasks();
+  hideHabits();
+  hideAssistant();
+  hideWorklog();
   // Mở thẳng bằng link có #session: mục lịch sử bên dưới phải là danh sách, không phải chính session đó (showMain lo).
   showMain(id ? `#${conn.machine.name}/${id}` : '#new');
 }
@@ -2171,11 +2772,11 @@ async function openSession(conn: Conn, id: string) {
   }
   state.current = { conn, id };
   state.messages = [];
+  state.shells = [];
   msgNodes.clear();
   openGroups.clear();
   meta = {};
   hideSlash();
-  clearPendingFiles();
   renderComposerMeta();
   void modelsFor(conn).then(renderComposerMeta);
   state.streaming = '';
@@ -2184,6 +2785,8 @@ async function openSession(conn: Conn, id: string) {
   if ('Notification' in window && Notification.permission === 'default') void Notification.requestPermission();
   renderSessions();
   renderHeader();
+  renderPlaceholder();
+  switchComposer(`${conn.machine.name}/${id}`);
   renderMessages();
   renderAsks();
   await loadMessages(conn, id);
@@ -2193,6 +2796,9 @@ async function openSession(conn: Conn, id: string) {
 // Về danh sách. Session vẫn được giữ (tin nhắn, sự kiện tiếp tục về) để vuốt trái là hiện lại ngay.
 function closeChat() {
   hideTasks();
+  hideHabits();
+  hideAssistant();
+  hideWorklog();
   $('app').classList.remove('chat-open');
   syncInert();
   if (location.hash) history.replaceState(history.state, '', location.pathname);
@@ -2246,7 +2852,7 @@ function setupSwipe() {
       const blocked = inScrollableTable(t) || t.closest('pre, .thumbs, .attach-images, video, .menu, .slash-menu, textarea, input, select');
       fromChat = app.classList.contains('chat-open');
       const canGo = fromChat || !!state.current;
-      mode = isMobile() && e.touches.length === 1 && !blocked && canGo && !menuEl && !document.getElementById('lightbox') && !htmlViewerOpen() ? 'pending' : 'off';
+      mode = isMobile() && e.touches.length === 1 && !blocked && canGo && !menuEl && !document.getElementById('lightbox') && !htmlViewerOpen() && !csvViewerOpen() ? 'pending' : 'off';
       x0 = e.touches[0].clientX;
       y0 = e.touches[0].clientY;
       t0 = Date.now();
@@ -2324,34 +2930,6 @@ function setupViewport() {
   apply();
 }
 
-// Máy tính: ẩn / hiện thanh bên để tập trung vào chat. Nút ở thanh trên hoặc Ctrl+B; nhớ trên thiết bị này.
-const SIDE_KEY = 'claudemon:sideHidden';
-function setSideHidden(hidden: boolean) {
-  $('app').classList.toggle('side-hidden', hidden);
-  const btn = $('sideToggle');
-  const label = hidden ? 'Hiện thanh bên' : 'Ẩn thanh bên';
-  btn.title = `${label} (Ctrl+B)`;
-  btn.setAttribute('aria-label', label);
-  btn.setAttribute('aria-expanded', String(!hidden));
-  try {
-    localStorage.setItem(SIDE_KEY, hidden ? '1' : '');
-  } catch {}
-}
-
-function setupSideToggle() {
-  let hidden = false;
-  try {
-    hidden = localStorage.getItem(SIDE_KEY) === '1';
-  } catch {}
-  setSideHidden(hidden);
-  $('sideToggle').onclick = () => setSideHidden(!$('app').classList.contains('side-hidden'));
-  document.addEventListener('keydown', (e) => {
-    if (isMobile() || e.key.toLowerCase() !== 'b' || !(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return;
-    e.preventDefault();
-    setSideHidden(!$('app').classList.contains('side-hidden'));
-  });
-}
-
 function goBack() {
   if (history.state?.claudemon === 'chat') history.back();
   else closeChat();
@@ -2362,8 +2940,24 @@ async function send() {
   const text = input.value.trim();
   const cur = state.current;
   if ((!text && !pendingFiles.length) || !cur) return;
+  if (text === '/mcp' && curProvider() === 'claude') {
+    input.value = '';
+    autosize();
+    return void openMcpPanel();
+  }
+  if (isShellText(text)) {
+    if (!cur.id) return draftError('Lệnh terminal chạy trong thư mục của một session: gửi tin đầu tiên trước, rồi gõ !lệnh.');
+    return void runShell(cur.conn, cur.id, text.slice(1).trim());
+  }
   if (!cur.id) return void startDraft();
+  // Đang tự dừng vì hạn mức: phải mở chạy vượt giới hạn cho session này mới gửi được.
+  let overLimit = false;
+  if (pauseState(cur.conn, cur.id).blocked) {
+    if (!confirmOverLimit(cur.conn, curProvider())) return;
+    overLimit = true;
+  }
   stopVoice();
+  const draftKey = composerKey;
   input.value = '';
   autosize();
   const clientId = crypto.randomUUID();
@@ -2371,7 +2965,10 @@ async function send() {
   pendingFiles = [];
   renderTray();
   // Hiện ngay: ảnh xem trước bằng blob:, tệp khác ghi tên.
-  const blocks: Block[] = files.filter((f) => f.preview).map((f) => ({ type: 'image', image: { url: f.preview!, mediaType: f.type } }));
+  // Lệnh terminal đã chạy xong được agent gửi kèm tin này cho Claude.
+  const blocks: Block[] = state.shells.filter((r) => r.endedAt !== undefined).map((r) => ({ type: 'shell', command: r.command, output: r.output }));
+  state.shells = state.shells.filter((r) => r.endedAt === undefined);
+  blocks.push(...files.filter((f) => f.preview).map((f): Block => ({ type: 'image', image: { url: f.preview!, mediaType: f.type } })));
   const others = files.filter((f) => !f.preview).map((f) => `📎 ${f.name}`);
   const shown = [text, ...others].filter(Boolean).join('\n');
   if (shown) blocks.push({ type: 'text', text: shown });
@@ -2395,9 +2992,20 @@ async function send() {
         model: choice.model,
         effort: choice.effort,
         attachments: files.map(({ name, type, data }) => ({ name, type, data })),
+        overLimit: overLimit || undefined,
       },
     });
   } catch (err) {
+    // Agent đã chạm ngưỡng trước khi trang kịp biết: trả tin về ô nhập để gửi lại sau khi mở vượt giới hạn.
+    if ((err as { code?: string }).code === 'auto_paused') {
+      state.messages = state.messages.filter((m) => m.id !== clientId);
+      returnToDraft(draftKey, text, files);
+      if (!isCurrent(cur.conn, cur.id)) return;
+      const s2 = current();
+      if (s2) s2.state = 'idle';
+      renderHeader();
+    }
+    if (!isCurrent(cur.conn, cur.id)) return;
     state.lastResult = { ok: false, error: (err as Error).message };
     renderMessages();
   }
@@ -2407,6 +3015,100 @@ function autosize() {
   const t = $<HTMLTextAreaElement>('input');
   t.style.height = 'auto';
   t.style.height = Math.min(240, t.scrollHeight) + 'px';
+  // Mọi chỗ đổi chữ trong ô nhập đều gọi autosize, nên lưu bản nháp ở đây là đủ.
+  if (composerKey) writeDraft(composerKey, t.value);
+}
+
+// ---------- Tin đang viết dở ----------
+//
+// Mỗi session giữ tin viết dở của riêng nó, màn session mới cũng có một bản. Chữ lưu trong localStorage (tải lại
+// trang vẫn còn), tệp đính kèm chỉ giữ trong bộ nhớ.
+
+const NEW_DRAFT = 'new';
+const DRAFT_PREFIX = 'claudemon:draft:';
+// Bản nháp đang nằm trong ô nhập: 'new' hoặc '<máy>/<id session>'.
+let composerKey = '';
+let newDraftMachine = '';
+const draftFiles = new Map<string, PendingFile[]>();
+
+function readDraft(key: string): { text: string } {
+  try {
+    return { text: localStorage.getItem(DRAFT_PREFIX + key) ?? '' };
+  } catch {
+    return { text: '' };
+  }
+}
+
+function writeDraft(key: string, text: string) {
+  try {
+    if (text) localStorage.setItem(DRAFT_PREFIX + key, text);
+    else localStorage.removeItem(DRAFT_PREFIX + key);
+  } catch {}
+}
+
+// revoke: bỏ luôn ảnh xem trước (tin vừa gửi thì giữ, khung chat còn dùng).
+function dropDraft(key: string, revoke = true) {
+  writeDraft(key, '');
+  if (revoke) for (const f of draftFiles.get(key) ?? []) if (f.preview) URL.revokeObjectURL(f.preview);
+  draftFiles.delete(key);
+}
+
+// Cất tin đang viết ở chỗ cũ, lấy tin viết dở của chỗ mới ra.
+function switchComposer(key: string) {
+  if (key === composerKey) return;
+  stopVoice();
+  const input = $<HTMLTextAreaElement>('input');
+  if (composerKey) {
+    writeDraft(composerKey, input.value);
+    if (pendingFiles.length) draftFiles.set(composerKey, pendingFiles);
+    else draftFiles.delete(composerKey);
+  }
+  composerKey = key;
+  input.value = readDraft(key).text;
+  pendingFiles = draftFiles.get(key) ?? [];
+  draftFiles.delete(key);
+  autosize();
+  renderTray();
+  renderShellHint();
+}
+
+// Gửi không được: trả tin về đúng chỗ đã viết, trừ khi ở đó đã có tin mới.
+function returnToDraft(key: string, text: string, files: PendingFile[] = []) {
+  if (key === composerKey) {
+    const input = $<HTMLTextAreaElement>('input');
+    if (!input.value) input.value = text;
+    if (!pendingFiles.length) pendingFiles = files;
+    autosize();
+    renderTray();
+    renderShellHint();
+    return;
+  }
+  if (!readDraft(key).text) writeDraft(key, text);
+  if (files.length && !draftFiles.has(key)) draftFiles.set(key, files);
+}
+
+// Điền prompt soạn sẵn vào ô nhập của session mới. Đang có tin viết dở ở đó thì cho lấy lại.
+function prefillNew(text: string) {
+  const input = $<HTMLTextAreaElement>('input');
+  const old = { text: input.value, files: pendingFiles };
+  input.value = text;
+  pendingFiles = [];
+  autosize();
+  renderTray();
+  renderShellHint();
+  if (!old.text.trim() && !old.files.length) return;
+  showToast('Đã thay tin đang viết dở ở session mới', 'Bấm để lấy lại tin cũ', () => {
+    if (composerKey !== NEW_DRAFT) {
+      writeDraft(NEW_DRAFT, old.text);
+      draftFiles.set(NEW_DRAFT, old.files);
+      return openNewDraft();
+    }
+    input.value = old.text;
+    pendingFiles = old.files;
+    autosize();
+    renderTray();
+    renderShellHint();
+  });
 }
 
 function fillModes(select: HTMLSelectElement) {
@@ -2415,28 +3117,95 @@ function fillModes(select: HTMLSelectElement) {
 
 // ---------- Chọn thư mục làm việc cho session mới ----------
 
-const RECENT_CWDS = 2;
+const RECENT_CWDS = 4;
 let newCwd = '';
 // Session tự do: agent tạo thư mục riêng lúc gửi tin đầu, newCwd để trống.
 let newScratch = false;
 
-const pathKey = (p: string) => p.replace(/[\\/]+$/, '').toLowerCase();
+const samePath = (a: string, b: string) => normPath(a) === normPath(b);
+// Thư mục tạm: vẫn chọn được trong "Thư mục khác" nhưng không chiếm chỗ ở Gần đây.
+const isTemp = (p: string) => /[\\/](temp|tmp)([\\/]|$)/i.test(p);
 
-// Thư mục làm việc của một máy: lấy từ các session đã có và các đường dẫn tự thêm (đồng bộ qua library).
-// Trả về [gần đây nhất (tối đa 2), còn lại theo tên].
-function cwdChoices(conn: Conn) {
+// Dự án tự tạo có thư mục gốc đúng bằng đường dẫn này (thư mục con thì không tính).
+const rootDef = (machine: string, path: string) =>
+  liveProjects().find(([, p]) => p.roots.some((r) => r.machine === machine && samePath(r.path, path)));
+
+const appRootOf = (conn: Conn) => conn.appRoot;
+
+// Thư mục làm việc của một máy: từ các session đã có, thư mục gốc của dự án và các đường dẫn tự thêm (đồng bộ qua library).
+// latest: thư mục dùng gần nhất, kể cả đang ghim.
+function cwdChoices(conn: Conn): CwdGroups & { latest?: string } {
+  const machine = conn.machine.name;
   const byKey = new Map<string, { path: string; at: number }>();
   const add = (path: string, at: number) => {
-    const k = pathKey(path);
+    const k = normPath(path);
     const prev = byKey.get(k);
     if (!prev || at > prev.at) byKey.set(k, { path: prev?.path ?? path, at: Math.max(at, prev?.at ?? 0) });
   };
   for (const s of conn.sessions) if (s.cwd && !isScratch(s.cwd)) add(s.cwd, s.lastModified);
-  for (const p of Object.values(state.library.paths ?? {})) if (p.machine === conn.machine.name && !p.deleted) add(p.path, p.updatedAt);
-  const all = [...byKey.values()].sort((a, b) => b.at - a.at);
-  const recent = all.slice(0, RECENT_CWDS);
-  const rest = all.slice(RECENT_CWDS).sort((a, b) => folderName(a.path).localeCompare(folderName(b.path), 'vi'));
-  return { recent, rest };
+  const latest = [...byKey.values()].sort((a, b) => b.at - a.at)[0]?.path;
+  const saved = Object.values(state.library.paths ?? {}).filter((p) => p.machine === machine && !p.deleted);
+  for (const p of saved) add(p.path, 0);
+  for (const [, p] of liveProjects()) for (const r of p.roots) if (r.machine === machine) add(r.path, 0);
+  const app = appRootOf(conn);
+  if (app) add(app, 0);
+
+  const rows = [...byKey.values()].map((c): CwdRow & { order: number } => {
+    const def = rootDef(machine, c.path)?.[1];
+    const fixed = !!app && samePath(app, c.path);
+    const on = def ? !!def.pinned : saved.some((p) => p.pinned && samePath(p.path, c.path));
+    return {
+      path: c.path,
+      at: c.at,
+      name: fixed ? 'ClaudeMon' : (def?.name ?? folderName(c.path)),
+      code: fixed ? undefined : def?.code,
+      pin: fixed ? 'fixed' : on ? 'on' : 'off',
+      order: fixed ? -1 : (def?.order ?? 1000),
+    };
+  });
+  const byName = (a: CwdRow, b: CwdRow) => a.name.localeCompare(b.name, 'vi');
+  const pinned = rows.filter((r) => r.pin !== 'off').sort((a, b) => a.order - b.order || byName(a, b));
+  const free = rows.filter((r) => r.pin === 'off').sort((a, b) => b.at - a.at);
+  const recent = free.filter((r) => r.at && !isTemp(r.path)).slice(0, RECENT_CWDS);
+  return { pinned, recent, rest: free.filter((r) => !recent.includes(r)).sort(byName), latest };
+}
+
+const draftConn = () => connByName($<HTMLSelectElement>('newMachine').value);
+
+// Ghim / bỏ ghim: thư mục gốc của dự án tự tạo thì ghim cả dự án (mọi máy), còn lại ghim riêng thư mục đó trên máy này.
+async function togglePin(conn: Conn, row: CwdRow) {
+  const pinned = row.pin !== 'on';
+  const def = rootDef(conn.machine.name, row.path);
+  if (def) return void (await saveProjectDef({ id: def[0], pinned }));
+  const self = selfConn();
+  if (!self) throw new Error('Không nối được agent của máy đang mở trang');
+  state.library = (await api<{ library: Library }>(self, '/api/library/path', { body: { machine: conn.machine.name, path: row.path, pinned } })).library;
+}
+
+// Hàng nút chọn nhanh ngay trên ô chọn: hai ô cố định (Session tự do, ClaudeMon), dưới là hàng dự án đã ghim.
+function renderPins() {
+  const conn = draftConn();
+  const all = conn ? cwdChoices(conn).pinned : [];
+  const isOn = (path: string) => !newScratch && samePath(path, newCwd);
+  $('newFixed').replaceChildren(
+    fixedTiles([
+      { name: SCRATCH, sub: 'Không thuộc dự án nào', on: newScratch, run: () => setCwd('', true) },
+      ...all.filter((r) => r.pin === 'fixed').map((r) => ({ name: r.name, sub: r.path, on: isOn(r.path), run: () => setCwd(r.path) })),
+    ]),
+  );
+  const pinned = all.filter((r) => r.pin === 'on');
+  const codes = pinned.map((r) => r.code);
+  $('newPins').hidden = !pinned.length;
+  $('newPins').replaceChildren(
+    ...pinned.map((r) => {
+      // Dự án có nhiều thư mục trên cùng máy: mã trùng nhau thì hiện tên thư mục.
+      const text = r.code && codes.filter((c) => c === r.code).length === 1 ? r.code : folderName(r.path);
+      const b = button(text, 'pin-chip' + (isOn(r.path) ? ' on' : ''), () => setCwd(r.path));
+      b.title = `${r.name}\n${r.path}`;
+      b.setAttribute('aria-pressed', String(isOn(r.path)));
+      return b;
+    }),
+  );
 }
 
 function setCwd(path: string, scratch = false) {
@@ -2445,38 +3214,44 @@ function setCwd(path: string, scratch = false) {
   $('newCwdName').textContent = scratch ? SCRATCH : path ? folderName(path) : 'Chọn thư mục';
   $('newCwdPath').textContent = scratch ? '(không thuộc dự án nào)' : path ? `(${path})` : '';
   $('newCwdBtn').title = scratch ? 'Mỗi session tự do có một thư mục riêng trong ~/ClaudeMon/scratch-workspaces' : path;
+  renderPins();
+  renderQuick();
 }
 
 function fillCwds() {
   const conn = connByName($<HTMLSelectElement>('newMachine').value);
   if (!conn) return setCwd('');
-  const { recent, rest } = cwdChoices(conn);
-  const known = [...recent, ...rest].map((c) => pathKey(c.path));
+  const { pinned, recent, rest, latest } = cwdChoices(conn);
   // Giữ lựa chọn nếu máy mới cũng có thư mục đó; không thì lấy thư mục của session đang mở, rồi thư mục gần nhất.
   if (newScratch) return setCwd('', true);
-  if (newCwd && known.includes(pathKey(newCwd))) return setCwd(newCwd);
+  if (newCwd && [...pinned, ...recent, ...rest].some((c) => samePath(c.path, newCwd))) return setCwd(newCwd);
   const fromCurrent = state.current?.conn === conn ? current()?.cwd : undefined;
   if (fromCurrent && isScratch(fromCurrent)) return setCwd('', true);
-  setCwd(fromCurrent ?? recent[0]?.path ?? '');
+  setCwd(fromCurrent ?? latest ?? pinned[0]?.path ?? '');
 }
 
 function openCwdPicker() {
-  const conn = connByName($<HTMLSelectElement>('newMachine').value);
+  const conn = draftConn();
   if (!conn) return;
-  const { recent, rest } = cwdChoices(conn);
-  const item = (c: { path: string }): MenuItem => ({
-    label: folderName(c.path),
-    sub: c.path,
-    on: !newScratch && pathKey(c.path) === pathKey(newCwd),
-    run: () => setCwd(c.path),
+  const pick = (path: string, scratch = false) => {
+    closeMenu();
+    setCwd(path, scratch);
+  };
+  const box = cwdPicker({
+    groups: () => cwdChoices(conn),
+    isCurrent: (path) => !newScratch && samePath(path, newCwd),
+    scratch: newScratch,
+    timeAgo,
+    pick: (path) => pick(path),
+    pickScratch: () => pick('', true),
+    togglePin: async (row) => {
+      await togglePin(conn, row);
+      renderPins();
+    },
+    addPath: async (path) => pick(await addPath(conn, path)),
   });
-  const items: MenuItem[] = [
-    { label: `✦ ${SCRATCH}`, sub: 'Không thuộc dự án nào, mỗi session một thư mục riêng', on: newScratch, run: () => setCwd('', true) },
-  ];
-  if (recent.length) items.push('Gần đây', ...recent.map(item));
-  if (rest.length) items.push('Thư mục khác', ...rest.map(item));
-  items.push({ label: '＋ Thêm đường dẫn…', run: () => toggleAddPath(true) });
-  showMenu($('newCwdBtn'), items, `Thư mục trên máy ${conn.machine.name}`, true);
+  showPanel($('newCwdBtn'), `Thư mục trên máy ${conn.machine.name}`, box, true);
+  if (!isMobile()) box.querySelector('input')?.focus();
 }
 
 function toggleAddPath(show = $('addPathRow').hidden) {
@@ -2486,21 +3261,22 @@ function toggleAddPath(show = $('addPathRow').hidden) {
 }
 
 // Kiểm đường dẫn trên đúng máy sẽ chạy session, rồi lưu vào library để lần sau (và máy khác) chọn nhanh.
+async function addPath(conn: Conn, raw: string): Promise<string> {
+  const check = await api<{ ok: boolean; path: string }>(conn, '/api/path-check', { body: { path: raw } });
+  if (!check.ok) throw new Error(`Không có thư mục này trên máy ${conn.machine.name}`);
+  const self = selfConn();
+  if (self) state.library = (await api<{ library: Library }>(self, '/api/library/path', { body: { machine: conn.machine.name, path: check.path } })).library;
+  return check.path;
+}
+
 async function saveNewPath() {
-  const conn = connByName($<HTMLSelectElement>('newMachine').value);
+  const conn = draftConn();
   const input = $<HTMLInputElement>('addPathInput');
   const raw = input.value.trim();
   const err = $('addPathError');
   if (!conn || !raw) return;
   try {
-    const check = await api<{ ok: boolean; path: string }>(conn, '/api/path-check', { body: { path: raw } });
-    if (!check.ok) throw new Error(`Không có thư mục này trên máy ${conn.machine.name}`);
-    const self = selfConn();
-    if (self) {
-      const r = await api<{ library: Library }>(self, '/api/library/path', { body: { machine: conn.machine.name, path: check.path } });
-      state.library = r.library;
-    }
-    setCwd(check.path);
+    setCwd(await addPath(conn, raw));
     input.value = '';
     toggleAddPath(false);
   } catch (e) {
@@ -2509,12 +3285,48 @@ async function saveNewPath() {
   }
 }
 
+// Ba cách chạy session mới: Claude, ChatGPT (chỉ hiện khi máy có Codex đã đăng nhập), Auto. Gọi lại khi hạn mức hay Codex đổi.
+function renderProvider() {
+  const conn = state.current?.conn;
+  if (!conn) return;
+  const cur = draftModeOn(conn);
+  for (const b of document.querySelectorAll<HTMLButtonElement>('#newProvider button')) {
+    const on = b.dataset.provider === cur;
+    b.hidden = b.dataset.provider === 'codex' && !conn.codex?.available;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-pressed', String(on));
+  }
+  const hint = $('providerHint');
+  hint.hidden = cur !== 'auto';
+  hint.textContent =
+    draftProvider(conn) === 'codex' ? 'Claude đang chạm ngưỡng hạn mức nên chạy bằng ChatGPT. Model và effort tự chọn theo tin đầu.' : 'Đọc tin đầu rồi tự chọn model và effort. Chạy bằng Claude, hết hạn mức thì sang ChatGPT.';
+  renderPlaceholder();
+  void initDraftChoices(conn);
+}
+
+function setDraftMode(m: DraftMode) {
+  draftMode = m;
+  try {
+    localStorage.setItem(DRAFT_MODE_KEY, m);
+  } catch {
+    // Trình duyệt chặn lưu: chỉ nhớ tới khi tải lại trang.
+  }
+  renderProvider();
+  renderPauseBar();
+}
+
+function renderPlaceholder() {
+  $<HTMLTextAreaElement>('input').placeholder = `Nhắn cho ${BOT[curProvider()]}… (!lệnh: chạy terminal)`;
+}
+
 // Mở màn chat trống để bắt đầu session mới (như Claude): chọn máy + thư mục trong khung chat, gõ ở ô nhập chung.
 function openNewDraft() {
   const online = state.conns.filter((c) => c.ok);
   const prev = state.current?.conn;
   // Lúc mới mở app có thể chưa kết nối xong: vẫn mở trên máy đang phục vụ trang.
-  const conn = (prev && prev.ok ? prev : (online.find((c) => c.base === '') ?? online[0])) ?? selfConn() ?? state.conns[0];
+  // Đang viết dở ở session mới thì mở lại đúng máy đã chọn cho tin đó.
+  const kept = readDraft(NEW_DRAFT).text || draftFiles.get(NEW_DRAFT)?.length ? connByName(newDraftMachine) : undefined;
+  const conn = kept?.ok ? kept : (prev && prev.ok ? prev : (online.find((c) => c.base === '') ?? online[0])) ?? selfConn() ?? state.conns[0];
   if (!conn) return;
   stopVoice();
   enterDraft(conn);
@@ -2543,24 +3355,31 @@ function enterDraft(conn: Conn) {
   fillCwds();
   toggleAddPath(false);
   $('newError').hidden = true;
-  void initDraftChoices(conn);
+  renderProvider();
   showChat(conn, '');
   renderSessions();
   renderHeader();
+  switchComposer(NEW_DRAFT);
+  newDraftMachine = conn.machine.name;
   renderMessages();
   renderAsks();
   renderComposerMeta();
 }
 
-// Mặc định cho session mới: Opus 5.5 (ưu tiên lựa chọn ghi rõ Opus 5.5, không có thì Default) · Medium · Bypass.
+// Claude: Opus mới nhất · Medium. ChatGPT: Astra mới nhất · Medium. Auto: cũng mở bằng mặc định đó rồi agent tự đổi theo tin đầu.
 async function initDraftChoices(conn: Conn) {
   const key = `${conn.machine.name}:`;
-  if (!choices.has(key)) choices.set(key, { mode: NEW_SESSION_MODE, effort: NEW_SESSION_EFFORT });
-  const models = await modelsFor(conn);
-  const ch = choices.get(key)!;
+  const provider = draftProvider(conn);
+  // Đổi cách chạy thì bỏ model đã chọn cho cách cũ, giữ chế độ quyền.
+  const how = `${draftModeOn(conn)}:${provider}`;
+  const old = choices.get(key);
+  if (old?.how !== how) choices.set(key, { mode: old?.mode ?? NEW_SESSION_MODE, effort: DEFAULT_EFFORT, auto: draftModeOn(conn) === 'auto', how });
+  if (isCurrent(conn, '')) renderComposerMeta();
+  const models = await modelsFor(conn, provider);
+  const ch = choices.get(key);
+  if (!ch || ch.how !== how) return;
   if (!ch.model) {
-    const mentions = (m: ModelOption) => /opus 5\.5/i.test(`${m.displayName} ${m.description}`);
-    const pick = models.find((m) => m.value !== 'default' && mentions(m)) ?? models.find(mentions) ?? models.find((m) => m.value === 'default');
+    const pick = defaultModel(models, provider);
     if (pick) ch.model = pick.value;
     if (ch.effort && pick && !pick.efforts.includes(ch.effort)) delete ch.effort;
   }
@@ -2593,6 +3412,9 @@ async function startDraft() {
   const key = `${conn.machine.name}:`;
   const choice = choices.get(key) ?? {};
   const clientId = crypto.randomUUID();
+  const provider = draftProvider(conn);
+  const overLimit = !!usageOf(conn, provider)?.autoPause?.hit;
+  if (overLimit && !confirmOverLimit(conn, provider)) return;
   starting = true;
   draftError('');
   $<HTMLButtonElement>('sendBtn').disabled = true;
@@ -2601,19 +3423,33 @@ async function startDraft() {
       body: {
         cwd: newCwd,
         scratch: newScratch || undefined,
+        provider: provider === 'codex' ? provider : undefined,
         text,
         clientId,
         mode: choice.mode ?? NEW_SESSION_MODE,
         model: choice.model || undefined,
         effort: choice.effort || undefined,
+        auto: choice.auto || undefined,
         attachments: files.map(({ name, type, data }) => ({ name, type, data })),
+        overLimit: overLimit || undefined,
       },
+      // Lần đầu có thể phải chờ Codex khởi động.
+      timeout: 60_000,
     });
-    input.value = '';
-    autosize();
-    pendingFiles = [];
-    renderTray();
-    choices.set(`${conn.machine.name}:${id}`, { ...choice });
+    // Danh sách session về sau: ghi tạm để khung chat biết ngay đang chạy bằng ChatGPT.
+    if (provider === 'codex' && !conn.sessions.some((s) => s.id === id))
+      conn.sessions.unshift({ id, provider, title: '(session mới)', cwd: newCwd, lastModified: Date.now(), live: true, state: 'running', elsewhere: false });
+    // Chỉ xoá bản nháp của session mới: người dùng có thể đã sang session khác và đang gõ ở đó.
+    if (composerKey === NEW_DRAFT) {
+      input.value = '';
+      autosize();
+      pendingFiles = [];
+      renderTray();
+    } else dropDraft(NEW_DRAFT, false);
+    // Tự chọn: model và effort do agent quyết, báo về qua meta.route (adoptRoute); đừng gửi lại bản mặc định ở tin sau.
+    choices.set(`${conn.machine.name}:${id}`, choice.auto ? { mode: choice.mode } : { ...choice });
+    // Bỏ lựa chọn của bản nháp: session mới kế tiếp lại về mặc định.
+    choices.delete(key);
     if (!isCurrent(conn, '')) return; // người dùng đã chuyển đi chỗ khác
     // Mở session; hiện sẵn tin đầu (kể cả ảnh) nếu transcript chưa kịp ghi.
     const blocks: Block[] = files.filter((f) => f.preview).map((f) => ({ type: 'image', image: { url: f.preview!, mediaType: f.type } }));
@@ -2632,24 +3468,51 @@ async function startDraft() {
   }
 }
 
+function openTasksFromHash() {
+  const [, id, tab, sub] = decodeURIComponent(location.hash.slice(1)).split('/');
+  if (tab !== 'patches') return openTasks(id);
+  openTasks(id, null, 'patches');
+  const x = sub ? state.library.patches?.[sub] : undefined;
+  if (taskView && x && !x.deleted && x.project === id) {
+    taskView.patch = sub;
+    renderTasks();
+  }
+}
+
 // Mở app: link có #session thì mở session đó, không thì mở sẵn màn session mới (như Claude).
 function startup() {
   const [machine, id] = decodeURIComponent(location.hash.slice(1)).split('/');
-  if (machine === 'tasks' && id && state.library.projectDefs[id]) openTasks(id);
+  if (machine === 'tasks' && id && state.library.projectDefs[id]) openTasksFromHash();
+  else if (machine === 'habits') openHabits();
+  else if (machine === 'assistant') showAssistant(id, decodeURIComponent(location.hash.slice(1)).split('/')[2]);
+  else if (machine === 'worklog') showWorklog(id);
   else if (machine && id && connByName(machine)) openFromHash();
   else if (!state.current) openNewDraft();
 }
 
 function openFromHash() {
   const [machine, id] = decodeURIComponent(location.hash.slice(1)).split('/');
-  // #tasks/<id dự án>: trang task của dự án.
+  // #tasks/<id dự án>: trang task của dự án; #tasks/<id dự án>/patches[/<id patch>]: trang patch.
   if (machine === 'tasks') {
-    if (id && state.library.projectDefs[id] && taskView?.project !== id) openTasks(id);
+    if (id && state.library.projectDefs[id] && taskView?.project !== id) openTasksFromHash();
+    return;
+  }
+  if (machine === 'habits') {
+    if (!habitsOpen()) (hideAssistant(), hideWorklog(), openHabits());
+    return;
+  }
+  if (machine === 'worklog') {
+    if (!worklogOpen()) showWorklog(id);
+    return;
+  }
+  if (machine === 'assistant') {
+    const act = decodeURIComponent(location.hash.slice(1)).split('/')[2];
+    if (!assistantOpen() || act) showAssistant(id, act);
     return;
   }
   const target = machine && id ? connByName(machine) : undefined;
   if (target && !isCurrent(target, id)) void openSession(target, id);
-  else if (!target && (state.current || taskView) && location.hash !== '#new') closeChat();
+  else if (!target && (state.current || taskView || habitsOpen() || assistantOpen() || worklogOpen()) && location.hash !== '#new') closeChat();
 }
 
 // ---------- Chọn nhiều session, dọn session cũ ----------
@@ -2683,18 +3546,8 @@ function openSelectMenu(anchor: HTMLElement) {
     setSelecting(false);
   };
   const menu: MenuItem[] = [
-    { label: 'Ghim', run: () => void done({ pinned: true }) },
-    { label: 'Bỏ ghim', run: () => void done({ pinned: false }) },
-    'Chuyển vào thư mục',
-    ...liveFolders().map(([id, f]) => ({ label: f.name, run: () => void done({ folder: id }) })),
-    {
-      label: '＋ Thư mục mới…',
-      run: async () => {
-        const id = await newFolder();
-        if (id) await done({ folder: id });
-      },
-    },
-    { label: 'Bỏ khỏi thư mục', run: () => void done({ folder: null }) },
+    { row: [{ label: 'Ghim', icon: 'pin', run: () => done({ pinned: true }) }, { label: 'Bỏ ghim', icon: 'close', run: () => done({ pinned: false }) }] },
+    folderMenu('Chuyển vào thư mục', (id) => done({ folder: id })),
   ];
   showMenu(anchor, menu, `${items.length} session`);
 }
@@ -2796,13 +3649,13 @@ function openProjectDialog(id: string | null, seed: ProjectRoot[] = []) {
   form.append(
     Object.assign(document.createElement('h3'), { className: 'pd-title', textContent: id ? 'Sửa dự án' : 'Dự án mới' }),
     field('Tên dự án', name),
-    field('Mã (đầu mã task, vd MSO → MSO-12)', code),
+    field('Mã (đầu mã task, vd APP → APP-12)', code),
     Object.assign(document.createElement('span'), {
       className: 'ask-text-label',
       textContent: 'Thư mục gốc trên từng máy (session ở thư mục này hoặc thư mục con thuộc dự án)',
     }),
     rootsBox,
-    button('＋ Thêm thư mục', 'ghost-btn pd-add', () => addRoot().focus()),
+    button('Thêm thư mục', 'ghost-btn pd-add', () => addRoot().focus()),
     err,
     actions,
   );
@@ -2888,20 +3741,26 @@ function openProjectMenu(id: string, anchor: HTMLElement, items: Item[]) {
   const ids = liveProjects().map(([pid]) => pid);
   const pos = ids.indexOf(id);
   const menu: MenuItem[] = [
-    { label: 'Task của dự án', sub: `${liveTasks(id).filter(([, t]) => t.status !== 'done').length} chưa xong`, run: () => openTasks(id) },
-    { label: 'Checklist của dự án', sub: `${liveChecklists(id).length} checklist`, run: () => openTasks(id, null, 'checklists') },
+    {
+      tiles: [
+        { label: `Task (${liveTasks(id).filter(([, t]) => t.status !== 'done').length})`, title: 'Task chưa xong của dự án', icon: 'list', run: () => openTasks(id) },
+        { label: `Checklist (${liveChecklists(id).length})`, icon: 'select', run: () => openTasks(id, null, 'checklists') },
+        { label: `Patch (${livePatches(id).length})`, title: 'Patch note từng phiên bản', icon: 'doc', run: () => openTasks(id, null, 'patches') },
+      ],
+    },
   ];
   const roots = p.roots.filter((r) => connByName(r.machine)?.ok);
-  if (roots.length) {
-    menu.push('Session mới');
-    for (const r of roots) menu.push({ label: `Máy ${r.machine}`, sub: r.path, run: () => newSessionIn(connByName(r.machine)!, r.path) });
-  }
-  menu.push('Dự án');
-  menu.push({ label: 'Sửa dự án…', run: () => openProjectDialog(id) });
-  if (pos > 0) menu.push({ label: 'Lên trên', run: () => void moveProject(id, -1) });
-  if (pos >= 0 && pos < ids.length - 1) menu.push({ label: 'Xuống dưới', run: () => void moveProject(id, 1) });
-  menu.push({ label: '＋ Dự án mới…', run: () => openProjectDialog(null) });
-  if (items.length) menu.push({ label: `Xoá ${items.length} session…`, danger: true, run: () => void confirmDelete(items, `${items.length} session của dự án "${p.name}"`) });
+  const start = (r: ProjectRoot) => newSessionIn(connByName(r.machine)!, r.path);
+  if (roots.length === 1) menu.push({ label: 'Session mới', icon: 'plus', sub: `Máy ${roots[0].machine}: ${roots[0].path}`, run: () => start(roots[0]) });
+  else if (roots.length)
+    menu.push({ label: 'Session mới', icon: 'plus', items: () => roots.map((r) => ({ label: `Máy ${r.machine}`, sub: r.path, run: () => start(r) })) });
+  menu.push({ label: 'Sửa dự án…', icon: 'edit', run: () => openProjectDialog(id) });
+  menu.push({ label: 'Dự án mới…', icon: 'folderPlus', run: () => openProjectDialog(null) });
+  const move: MenuAction[] = [];
+  if (pos > 0) move.push({ label: 'Lên trên', icon: 'up', run: () => void moveProject(id, -1) });
+  if (pos >= 0 && pos < ids.length - 1) move.push({ label: 'Xuống dưới', icon: 'down', run: () => void moveProject(id, 1) });
+  if (move.length) menu.push({ row: move });
+  if (items.length) menu.push({ label: `Xoá ${items.length} session…`, icon: 'trash', danger: true, run: () => void confirmDelete(items, `${items.length} session của dự án "${p.name}"`) });
   showMenu(anchor, menu, p.name);
 }
 
@@ -2924,8 +3783,10 @@ const defaultTaskFilter = (): TaskFilter => ({ status: 'open', priority: 'all', 
 // tab: trang Task hay Checklist; cl: id checklist mẫu đang xem ('new' = đang tạo); run: id lượt chạy đang xem.
 let taskView: {
   project: string;
-  tab: 'tasks' | 'checklists';
+  tab: PageTab;
   task: string | null;
+  // id patch đang xem (tab Patch).
+  patch: string | null;
   cl: string | null;
   run: string | null;
   editing: boolean;
@@ -2947,12 +3808,18 @@ function showMain(hash: string) {
   syncInert();
 }
 
-function openTasks(project: string, task: string | null = null, tab: 'tasks' | 'checklists' = 'tasks') {
+type PageTab = 'tasks' | 'checklists' | 'patches';
+
+function openTasks(project: string, task: string | null = null, tab: PageTab = 'tasks') {
   if (!state.library.projectDefs[project]) return;
   closeMenu();
-  taskView = { project, tab, task, cl: null, run: null, editing: false, filter: taskView?.project === project ? taskView.filter : defaultTaskFilter() };
+  hideHabits();
+  hideAssistant();
+  hideWorklog();
+  taskView = { project, tab, task, cl: null, run: null, patch: null, editing: false, filter: taskView?.project === project ? taskView.filter : defaultTaskFilter() };
   taskDraft = null;
   clDraft = null;
+  ptDraft = null;
   $('tasksPage').hidden = false;
   showMain(`#tasks/${project}`);
   renderTasks();
@@ -2965,6 +3832,7 @@ function hideTasks() {
   taskView = null;
   taskDraft = null;
   clDraft = null;
+  ptDraft = null;
   $('tasksPage').hidden = true;
   $('tasksPage').replaceChildren();
   renderSessions();
@@ -2983,6 +3851,7 @@ function taskBack() {
   if (!taskView) return;
   if (taskView.editing && !confirmLeaveEdit()) return;
   if (taskView.tab === 'checklists') return checklistBack();
+  if (taskView.tab === 'patches') return patchBack();
   if (taskView.editing && taskView.task !== 'new') {
     taskView.editing = false;
     taskDraft = null;
@@ -2996,6 +3865,7 @@ function taskBack() {
 
 function confirmLeaveEdit(): boolean {
   if (taskView?.tab === 'checklists') return confirmLeaveChecklistEdit();
+  if (taskView?.tab === 'patches') return confirmLeavePatchEdit();
   if (!taskView?.editing || !taskDraft) return true;
   const t = taskView.task && taskView.task !== 'new' ? state.library.tasks[taskView.task] : undefined;
   const changed = t
@@ -3048,6 +3918,7 @@ function renderTasks() {
   const p = state.library.projectDefs[taskView.project];
   if (!p || p.deleted) return closeTasks();
   if (taskView.tab === 'checklists') return renderChecklists(page, p);
+  if (taskView.tab === 'patches') return renderPatches(page, p);
   if (taskView.task && taskView.task !== 'new' && (!state.library.tasks[taskView.task] || state.library.tasks[taskView.task].deleted)) {
     taskView.task = null;
     taskView.editing = false;
@@ -3063,7 +3934,7 @@ function tasksHead(title: string, sub: string, actions: HTMLElement[]) {
   back.setAttribute('aria-label', 'Quay lại');
   const wrap = el('div', 'title-wrap');
   wrap.append(el('div', 'title', title), el('div', 'subtitle', sub));
-  head.append(back, wrap, ...actions);
+  head.append(sideToggleButton(), back, wrap, ...actions);
   return head;
 }
 
@@ -3086,7 +3957,7 @@ function renderTaskList(page: HTMLElement, project: string, p: LibraryProjectDef
   const prank = (t: LibraryTask) => TASK_PRIORITY_ORDER.indexOf(prio(t));
   shown.sort(([, a], [, b]) => rank[a.status] - rank[b.status] || prank(a) - prank(b) || b.num - a.num);
 
-  const add = button('＋ Task mới', 'primary-btn', () => {
+  const add = button('Task mới', 'primary-btn', () => {
     taskView = { ...taskView!, task: 'new', editing: true };
     // Đang lọc theo một mức ưu tiên / phiên bản thì task mới nhận luôn giá trị đó.
     taskDraft = {
@@ -3165,7 +4036,7 @@ function renderTaskList(page: HTMLElement, project: string, p: LibraryProjectDef
     row.append(el('span', 'task-code', taskCode(t)), title, pc, sc, el('span', 'task-ver' + (t.version ? '' : ' none'), t.version || '—'));
     list.append(row);
   }
-  if (!shown.length) list.append(el('p', 'task-empty', all.length ? 'Không có task nào khớp bộ lọc.' : 'Chưa có task nào. Bấm ＋ Task mới để thêm.'));
+  if (!shown.length) list.append(el('p', 'task-empty', all.length ? 'Không có task nào khớp bộ lọc.' : 'Chưa có task nào. Bấm Task mới để thêm.'));
   else list.append(el('p', 'task-hint', `${shown.length} / ${all.length} task`));
 
   const body = el('div', 'tasks-body');
@@ -3307,7 +4178,7 @@ function renderTaskEditor(page: HTMLElement, p: LibraryProjectDef) {
     e.preventDefault();
     void upload([...(e.dataTransfer?.files ?? [])]);
   };
-  const addImg = button('＋ Thêm ảnh', 'ghost-btn', () => file.click());
+  const addImg = button('Thêm ảnh', 'ghost-btn', () => file.click());
   const row = el('div', 'task-meta');
   const verLabel = el('label', 'task-date', 'Target version');
   verLabel.htmlFor = version.id = 'taskVersion';
@@ -3375,9 +4246,7 @@ async function sessionForTask(id: string, anchor: HTMLElement) {
   const t = state.library.tasks[id];
   pickProjectRoot(t.project, anchor, 'Session mới cho task', async (r) => {
     newSessionIn(connByName(r.machine)!, r.path);
-    const input = $<HTMLTextAreaElement>('input');
-    input.value = [`${taskCode(t)}: ${t.title}`, t.body.trim()].filter(Boolean).join('\n\n');
-    autosize();
+    prefillNew([`${taskCode(t)}: ${t.title}`, t.body.trim()].filter(Boolean).join('\n\n'));
     const files: File[] = [];
     for (const [i, img] of t.images.entries()) {
       try {
@@ -3448,12 +4317,13 @@ function textToItems(text: string, prev: ChecklistItem[]): ChecklistItem[] {
 function pageTabs() {
   const tabs = el('div', 'view-switch task-tabs');
   tabs.setAttribute('role', 'tablist');
-  for (const [tab, label] of [['tasks', 'Task'], ['checklists', 'Checklist']] as const) {
+  for (const [tab, label] of [['tasks', 'Task'], ['checklists', 'Checklist'], ['patches', 'Patch']] as const) {
     const b = button(label, taskView!.tab === tab ? 'on' : '', () => {
       if (taskView!.tab === tab) return;
-      taskView = { ...taskView!, tab, task: null, cl: null, run: null, editing: false };
+      taskView = { ...taskView!, tab, task: null, cl: null, run: null, patch: null, editing: false };
       taskDraft = null;
       clDraft = null;
+      ptDraft = null;
       renderTasks();
       renderSessions();
     });
@@ -3567,7 +4437,7 @@ function runRow(id: string, r: LibraryChecklistRun, showName: boolean) {
 }
 
 function renderChecklistList(page: HTMLElement, p: LibraryProjectDef) {
-  const head = tasksHead(`Checklist · ${p.name}`, 'Bộ kiểm tra dùng lại được, vd verify trước khi release', [button('＋ Checklist mới', 'primary-btn', () => newChecklist())]);
+  const head = tasksHead(`Checklist · ${p.name}`, 'Bộ kiểm tra dùng lại được, vd verify trước khi release', [button('Checklist mới', 'primary-btn', () => newChecklist())]);
   const body = el('div', 'tasks-body');
   body.append(pageTabs());
   const cls = liveChecklists(taskView!.project);
@@ -3808,7 +4678,7 @@ function renderRun(page: HTMLElement, p: LibraryProjectDef, id: string) {
       meta.append(el('span', 'cl-by', ` — ${res.by === 'claude' ? 'Claude' : 'bạn'}, ${new Date(res.updatedAt).toLocaleString('vi-VN', { hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit' })}`));
       main.append(meta);
     }
-    const note = button('✎', 'icon-btn cl-note-btn', async () => {
+    const note = iconButton('edit', 'icon-btn cl-note-btn', async () => {
       const n = prompt(`Ghi chú cho mục:\n${i.text}`, res?.note ?? '');
       if (n !== null) await setResult(id, i.id, cur, n);
     });
@@ -3855,9 +4725,739 @@ function verifyRun(id: string, anchor: HTMLElement) {
   const p = state.library.projectDefs[r.project];
   pickProjectRoot(r.project, anchor, 'Verify bằng Claude', (root) => {
     newSessionIn(connByName(root.machine)!, root.path);
+    prefillNew(verifyPrompt(id, r, p));
+  });
+}
+
+// ---------- Patch note theo phiên bản ----------
+//
+// Mỗi phiên bản của dự án có một patch: các dòng gửi người chơi (tiếng Anh) chia theo 5 nhóm New Content / New Update /
+// Main Event / Other Events / Bug fixed and Changes. Mỗi mục có số thứ tự, tiến độ theo 5 vị trí GD / Client / Server /
+// Visual / QA (thiếu một vị trí là chưa xong), có thể chỉ để nội bộ (không hiện cho người chơi) hoặc bỏ khỏi bản này.
+// Xem trước hai bản Markdown: người chơi và team theo dõi. Claude soạn từ git hoặc verify qua tool patch_get / patch_write.
+
+// Đang sửa dạng chữ: các mục và ghi chú của bản.
+let ptDraft: { text: string; notes: string } | null = null;
+// Nút chép chỉ lấy mục đã xong (nhớ trên thiết bị này).
+let ptOnlyDone = localStorage.getItem('claudemon.patchOnlyDone') === '1';
+// Bản người chơi kèm chữ trong ngoặc sau mục chưa xong (lý do / vị trí còn thiếu), để gửi UA trước.
+let ptWip = localStorage.getItem('claudemon.patchWip') === '1';
+// Chi tiết các mục: mặc định mở hết hay thu hết (nhớ trên thiết bị), ptFlip là các mục đang khác mặc định.
+let ptOpenAll = localStorage.getItem('claudemon.patchOpenAll') === '1';
+const ptFlip = new Set<string>();
+const ptIsOpen = (item: string) => ptOpenAll !== ptFlip.has(item);
+// Bản xem trước đang chọn, xem mã hay đã định dạng.
+let ptPreview: 'player' | 'team' = localStorage.getItem('claudemon.patchPreview') === 'team' ? 'team' : 'player';
+let ptPreviewRaw = localStorage.getItem('claudemon.patchPreviewRaw') === '1';
+
+const livePatches = (project: string) =>
+  Object.entries(state.library.patches ?? {})
+    .filter(([, x]) => x.project === project && !x.deleted)
+    .sort(([, a], [, b]) => b.version.localeCompare(a.version, undefined, { numeric: true }));
+
+// Dòng "Patch" dưới Task / Checklist (chỉ khi dự án đã có patch): bản chưa phát hành mới nhất và tiến độ của nó.
+function patchLinkRow(project: string) {
+  const row = document.createElement('div');
+  row.className = 'session task-link' + (taskView?.project === project && taskView.tab === 'patches' ? ' active' : '');
+  const b = button('', 'session-main', () => openTasks(project, null, 'patches'));
+  const cur = livePatches(project).find(([, x]) => x.status !== 'released');
+  const s = cur ? patchStats(cur[1]) : undefined;
+  b.append(
+    Object.assign(document.createElement('span'), { className: 'task-ico', textContent: '◇' }),
+    Object.assign(document.createElement('span'), { className: 'name', textContent: 'Patch' }),
+    Object.assign(document.createElement('span'), { className: 'time', textContent: cur ? `${cur[1].version} · ${s!.done}/${s!.total}` : '' }),
+  );
+  row.append(b);
+  return row;
+}
+
+function patchBack() {
+  const v = taskView!;
+  if (v.editing) {
+    v.editing = false;
+    ptDraft = null;
+  } else if (v.patch) v.patch = null;
+  else return closeTasks();
+  renderTasks();
+}
+
+function confirmLeavePatchEdit(): boolean {
+  if (!taskView?.editing || !ptDraft || !taskView.patch) return true;
+  const x = state.library.patches?.[taskView.patch];
+  const changed = !x || ptDraft.text !== patchToText(x.items) || ptDraft.notes !== x.notes;
+  return !changed || confirm('Bỏ những gì đang sửa?');
+}
+
+function renderPatches(page: HTMLElement, p: LibraryProjectDef) {
+  const v = taskView!;
+  if (v.patch && (!state.library.patches?.[v.patch] || state.library.patches[v.patch].deleted)) {
+    v.patch = null;
+    v.editing = false;
+  }
+  if (v.editing && v.patch) return renderPatchEditor(page, p, v.patch);
+  if (v.patch) return renderPatchDetail(page, p, v.patch);
+  renderPatchList(page, p);
+}
+
+function patchStatusPill(s: PatchStatus) {
+  return el('span', `task-status pt-${s}`, PATCH_STATUS_LABEL[s]);
+}
+
+function patchBar(x: LibraryPatch) {
+  const s = patchStats(x);
+  const bar = el('div', 'cl-bar');
+  bar.title = `${s.done} đã xong · ${s.todo} chưa xong${s.dropped ? ` · ${s.dropped} bỏ khỏi bản` : ''}`;
+  if (s.done) {
+    const seg = el('span', 'cl-seg pass');
+    seg.style.width = `${(100 * s.done) / Math.max(1, s.total)}%`;
+    bar.append(seg);
+  }
+  return bar;
+}
+
+const fmtDate = (d?: string) => (d ? new Date(`${d}T00:00:00`).toLocaleDateString('vi-VN') : '');
+
+function renderPatchList(page: HTMLElement, p: LibraryProjectDef) {
+  const head = tasksHead(`Patch · ${p.name}`, 'Patch note theo phiên bản, mỗi dòng là một mục cần làm xong', [
+    button('Phiên bản mới', 'primary-btn', () => void newPatch(taskView!.project)),
+  ]);
+  const body = el('div', 'tasks-body');
+  body.append(pageTabs());
+  const list = el('div', 'task-list');
+  const patches = livePatches(taskView!.project);
+  for (const [id, x] of patches) {
+    const row = button('', 'task-row cl-run-row', () => {
+      taskView = { ...taskView!, patch: id };
+      renderTasks();
+    });
+    const s = patchStats(x);
+    row.append(
+      el('span', 'task-ico', '◇'),
+      el('span', 'task-title', `Phiên bản ${x.version}`),
+      patchStatusPill(x.status),
+      el('span', 'task-date', fmtDate(x.releaseDate)),
+      patchBar(x),
+      el('span', 'cl-run-sum' + (s.total && s.done === s.total ? ' all-pass' : ''), `${s.done}/${s.total} xong`),
+    );
+    list.append(row);
+  }
+  if (!patches.length)
+    list.append(
+      el('p', 'task-empty', 'Chưa có patch nào. Tạo một phiên bản rồi thêm từng dòng, hoặc bấm "Claude soạn từ git" trong trang phiên bản.'),
+    );
+  body.append(list);
+  const err = el('p', 'form-error');
+  err.id = 'clError';
+  err.hidden = true;
+  body.append(err);
+  page.replaceChildren(head, body);
+}
+
+// Số kế tiếp: tăng số cuối của bản mới nhất (1.1.0 -> 1.1.1).
+function nextVersion(project: string): string {
+  const last = livePatches(project)[0]?.[1].version ?? projectVersions(project)[0];
+  if (!last) return '1.0.0';
+  const m = /^(.*?)(\d+)(\D*)$/.exec(last);
+  return m ? `${m[1]}${Number(m[2]) + 1}${m[3]}` : last;
+}
+
+async function newPatch(project: string) {
+  const version = prompt('Số phiên bản mới', nextVersion(project))?.trim();
+  if (!version) return;
+  const prev = livePatches(project).find(([, x]) => x.items.some((i) => i.state === 'todo'));
+  let from: string | undefined;
+  if (prev) {
+    const n = prev[1].items.filter((i) => i.state === 'todo').length;
+    if (confirm(`Bản ${prev[1].version} còn ${n} mục chưa xong. Chép sang bản ${version}?`)) from = prev[0];
+  }
+  const r = await postLibrary<{ id: string; library: Library }>('/api/library/patch', { project, version, from });
+  if (!r || !taskView) return;
+  taskView.patch = r.id;
+  renderTasks();
+}
+
+async function patchItems(patch: string, items: Record<string, unknown>[]) {
+  return postLibrary('/api/library/patch-item', { patch, items });
+}
+
+function renderPatchDetail(page: HTMLElement, p: LibraryProjectDef, id: string) {
+  const x = state.library.patches[id];
+  const items = normPatchItems(x.items);
+  const s = patchStats(x);
+  // Vẽ lại sau mỗi lần ghi: giữ chỗ đang cuộn nếu vẫn ở patch này.
+  const oldBody = page.querySelector<HTMLElement>('.tasks-body[data-patch]');
+  const keepScroll = oldBody?.dataset.patch === id ? oldBody.scrollTop : 0;
+  const edit = button('Sửa dạng chữ', 'ghost-btn', () => {
+    taskView!.editing = true;
+    ptDraft = { text: patchToText(x.items), notes: x.notes };
+    renderTasks();
+  });
+  const head = tasksHead(`Phiên bản ${x.version}`, `Patch note · ${p.name}`, [edit]);
+  const body = el('div', 'tasks-body task-detail');
+  body.dataset.patch = id;
+
+  // Trạng thái, ngày phát hành, tiến độ.
+  const meta = el('div', 'pt-meta');
+  const status = selectOf<PatchStatus>('task-status-select', PATCH_STATUSES.map((k) => [k, PATCH_STATUS_LABEL[k]]), x.status, (v) =>
+    void postLibrary('/api/library/patch', { id, status: v }),
+  );
+  status.setAttribute('aria-label', 'Trạng thái phiên bản');
+  const date = Object.assign(document.createElement('input'), { type: 'date', value: x.releaseDate ?? '', className: 'task-status-select' });
+  date.title = 'Ngày phát hành';
+  date.setAttribute('aria-label', 'Ngày phát hành');
+  date.onchange = () => void postLibrary('/api/library/patch', { id, releaseDate: date.value });
+  meta.append(status, date);
+  body.append(meta);
+  const sum = el('div', 'cl-summary');
+  sum.append(patchBar(x));
+  const counts = el('div', 'cl-counts');
+  counts.append(el('span', 'cl-count pass', `Đã xong ${s.done}`), el('span', 'cl-count', `Chưa xong ${s.todo}`));
+  if (s.hidden) counts.append(el('span', 'cl-count', `Chỉ nội bộ ${s.hidden}`));
+  if (s.dropped) counts.append(el('span', 'cl-count', `Bỏ khỏi bản ${s.dropped}`));
+  sum.append(counts);
+  body.append(sum);
+
+  const actions = el('div', 'task-actions');
+  const copy = button('Chép bản người chơi', 'primary-btn', () => void copyPatch(x, 'player'));
+  const only = el('label', 'pt-only');
+  const cb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: ptOnlyDone });
+  cb.onchange = () => {
+    ptOnlyDone = cb.checked;
+    localStorage.setItem('claudemon.patchOnlyDone', ptOnlyDone ? '1' : '0');
+    renderTasks();
+  };
+  only.append(cb, document.createTextNode(' Chỉ mục đã xong'));
+  only.title = 'Bản người chơi chỉ lấy mục đã xong mọi vị trí';
+  const draft = button('Claude soạn từ git', 'ghost-btn', () => askClaudePatch(id, draft, 'draft'));
+  const verify = button('Claude verify', 'ghost-btn', () => askClaudePatch(id, verify, 'verify'));
+  const fix = button('Claude sửa…', 'ghost-btn', () => quickPatchEdit(id, fix));
+  fix.title = 'Mở session với yêu cầu sửa patch soạn sẵn';
+  const more = iconButton('more', 'ghost-btn', () =>
+    showMenu(more, [
+      { label: 'Chép bản team', sub: 'Markdown, tiến độ từng vị trí', run: () => void copyPatch(x, 'team') },
+      {
+        label: 'Đổi số phiên bản',
+        run: async () => {
+          const v = prompt('Số phiên bản', x.version)?.trim();
+          if (v && v !== x.version) await postLibrary('/api/library/patch', { id, version: v });
+        },
+      },
+      {
+        label: 'Sửa ghi chú của bản',
+        run: () => {
+          taskView!.editing = true;
+          ptDraft = { text: patchToText(x.items), notes: x.notes };
+          renderTasks();
+        },
+      },
+      {
+        label: 'Xoá patch',
+        danger: true,
+        run: async () => {
+          if (!confirm(`Xoá patch ${x.version}?`)) return;
+          if (await postLibrary('/api/library/patch', { id, deleted: true })) patchBack();
+        },
+      },
+    ], `Phiên bản ${x.version}`),
+  );
+  more.setAttribute('aria-label', 'Thêm');
+  actions.append(copy, only, draft, verify, fix, more);
+  body.append(actions);
+
+  if (x.notes.trim()) {
+    const n = el('div', 'msg-assistant task-text');
+    n.innerHTML = md(x.notes);
+    body.append(n);
+  }
+
+  // Mở / thu chi tiết mọi mục một lần; từng mục vẫn mở riêng được bằng nút ▸ của nó.
+  if (items.length) {
+    const tools = el('div', 'pt-tools');
+    const fold = button('', 'ghost-btn pt-fold-all', () => {
+      const open = !items.every((i) => ptIsOpen(i.id));
+      ptOpenAll = open;
+      ptFlip.clear();
+      localStorage.setItem('claudemon.patchOpenAll', open ? '1' : '0');
+      for (const r of body.querySelectorAll<HTMLElement>('.pt-item')) setItemOpen(r, open);
+      syncFoldAll(id);
+    });
+    const live = items.filter((i) => i.state !== 'dropped').length;
+    tools.append(fold, el('span', 'pt-legend', `${live} mục · mỗi mục cần đủ ${PATCH_ROLES.map((r) => PATCH_ROLE_LABEL[r]).join(', ')}`));
+    body.append(tools);
+  }
+
+  for (const sec of PATCH_SECTIONS) body.append(patchSection(id, x, items, sec));
+
+  body.append(patchPreview(x));
+  const err = el('p', 'form-error');
+  err.id = 'clError';
+  err.hidden = true;
+  body.append(err);
+  page.replaceChildren(head, body);
+  syncFoldAll(id);
+  if (keepScroll) body.scrollTop = keepScroll;
+}
+
+// Chữ của nút mở / thu hết theo trạng thái các mục hiện tại.
+function syncFoldAll(id: string) {
+  const fold = document.querySelector<HTMLElement>('.pt-fold-all');
+  const x = state.library.patches?.[id];
+  if (!fold || !x) return;
+  const allOpen = normPatchItems(x.items).every((i) => ptIsOpen(i.id));
+  fold.textContent = allOpen ? 'Thu hết chi tiết' : 'Mở hết chi tiết';
+  fold.setAttribute('aria-expanded', String(allOpen));
+}
+
+// Bản xem trước: người chơi hoặc team, cả hai đều là Markdown (xem đã định dạng hay xem mã).
+function patchMarkdown(x: LibraryPatch, kind: 'player' | 'team') {
+  if (kind === 'player') return patchNoteMarkdown(x, ptOnlyDone, ptWip);
+  return patchTeamMarkdown(x, state.library.projectDefs[x.project]?.name, (tid) => {
+    const t = state.library.tasks[tid];
+    return t && !t.deleted ? `${taskCode(t)} ${t.title}` : undefined;
+  });
+}
+
+async function copyPatch(x: LibraryPatch, kind: 'player' | 'team') {
+  try {
+    await copyText(patchMarkdown(x, kind));
+    const left = kind === 'player' && !ptOnlyDone ? exportedItems(x).filter((i) => i.state !== 'done').length : 0;
+    showToast(
+      kind === 'player' ? 'Đã chép bản người chơi' : 'Đã chép bản team',
+      left ? `Có cả ${left} mục chưa xong. Bật "Chỉ mục đã xong" nếu muốn bỏ chúng.` : `Phiên bản ${x.version}, dạng Markdown`,
+      () => {},
+    );
+  } catch (e) {
+    showToast('Không chép được', (e as Error).message, () => {});
+  }
+}
+
+function patchPreview(x: LibraryPatch) {
+  const wrap = el('section', 'pt-preview-wrap');
+  const bar = el('div', 'pt-preview-bar');
+  bar.append(el('h3', 'cl-section', 'Xem trước'));
+  const sw = el('div', 'view-switch pt-kind');
+  sw.setAttribute('role', 'tablist');
+  const box = el('div', 'pt-preview-box');
+  const raw = button('', 'ghost-btn', () => {
+    ptPreviewRaw = !ptPreviewRaw;
+    localStorage.setItem('claudemon.patchPreviewRaw', ptPreviewRaw ? '1' : '0');
+    draw();
+  });
+  const draw = () => {
+    const text = patchMarkdown(x, ptPreview);
+    if (ptPreviewRaw) box.replaceChildren(el('pre', 'pt-preview', text));
+    else {
+      const d = el('div', 'msg-assistant task-text pt-md');
+      d.innerHTML = md(text);
+      box.replaceChildren(d);
+    }
+    for (const b of sw.querySelectorAll<HTMLButtonElement>('button')) {
+      const on = b.dataset.kind === ptPreview;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-selected', String(on));
+    }
+    raw.textContent = ptPreviewRaw ? 'Xem định dạng' : 'Xem mã';
+    wip.hidden = ptPreview !== 'player';
+  };
+  // Chỉ bản người chơi: thêm chữ trong ngoặc sau mục chưa xong, để gửi UA trước.
+  const wip = el('label', 'pt-only');
+  const wcb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: ptWip });
+  wcb.onchange = () => {
+    ptWip = wcb.checked;
+    localStorage.setItem('claudemon.patchWip', ptWip ? '1' : '0');
+    draw();
+  };
+  wip.append(wcb, document.createTextNode(' Ghi chú mục chưa xong'));
+  wip.title = 'Thêm "(chưa xong: lý do; còn Client, QA)" sau mục chưa xong ở bản người chơi — để gửi UA trước';
+  for (const [kind, label] of [['player', 'Người chơi'], ['team', 'Team theo dõi']] as const) {
+    const b = button(label, '', () => {
+      ptPreview = kind;
+      localStorage.setItem('claudemon.patchPreview', kind);
+      draw();
+    });
+    b.dataset.kind = kind;
+    b.setAttribute('role', 'tab');
+    sw.append(b);
+  }
+  const copy = button('Chép Markdown', 'ghost-btn', () => void copyPatch(x, ptPreview));
+  bar.append(sw, wip, raw, copy);
+  wrap.append(bar, box);
+  draw();
+  return wrap;
+}
+
+function patchSection(id: string, x: LibraryPatch, all: PatchItem[], sec: PatchSection) {
+  const wrap = el('section', 'pt-section');
+  const items = all.filter((i) => i.section === sec);
+  const live = items.filter((i) => i.state !== 'dropped');
+  const done = live.filter((i) => i.state === 'done').length;
+  wrap.append(el('h3', 'cl-section', `${PATCH_SECTION_LABEL[sec]}${live.length ? ` · ${done}/${live.length}` : ''}`));
+  const list = el('div', 'cl-items');
+  for (const r of groupRuns(items)) {
+    if (r.group) list.append(el('div', 'pt-group', r.group));
+    for (const i of r.items) list.append(patchItemRow(id, x, all, i));
+  }
+  const add = Object.assign(document.createElement('input'), {
+    type: 'text',
+    className: 'task-input pt-add',
+    placeholder: 'Thêm dòng, vd Added dark mode.',
+  });
+  add.dataset.section = sec;
+  add.setAttribute('aria-label', `Thêm dòng vào ${PATCH_SECTION_LABEL[sec]}`);
+  add.onkeydown = async (e) => {
+    if (e.key !== 'Enter' || e.isComposing) return;
+    const text = add.value.trim();
+    if (!text) return;
+    add.disabled = true;
+    const ok = await patchItems(id, [{ section: sec, text }]);
+    const again = document.querySelector<HTMLInputElement>(`.pt-add[data-section="${sec}"]`);
+    if (again) {
+      if (!ok) again.value = text;
+      again.disabled = false;
+      again.focus();
+    }
+  };
+  list.append(add);
+  wrap.append(list);
+  return wrap;
+}
+
+const ROLE_STATE_LABEL: Record<PatchRoleState, string> = { todo: 'chưa xong', done: 'xong', na: 'không cần' };
+const NEXT_ROLE_STATE: Record<PatchRoleState, PatchRoleState> = { todo: 'done', done: 'na', na: 'todo' };
+
+function setItemOpen(row: HTMLElement, open: boolean) {
+  row.classList.toggle('open', open);
+  const t = row.querySelector<HTMLElement>('.pt-toggle');
+  if (t) {
+    t.classList.toggle('open', open);
+    t.setAttribute('aria-expanded', String(open));
+  }
+}
+
+function patchItemRow(id: string, x: LibraryPatch, all: PatchItem[], i: PatchItem) {
+  const row = el('div', `cl-item pt-item ${i.state === 'done' ? 'pass' : i.state}${i.hidden ? ' internal' : ''}`);
+  const prog = itemProgress(i);
+  const mark = el('span', `pt-mark ${i.state}`, i.state === 'done' ? '✓' : i.state === 'dropped' ? '–' : '');
+  mark.title = i.state === 'done' ? 'Đã xong mọi vị trí' : i.state === 'dropped' ? 'Bỏ khỏi bản này' : `Chưa xong: ${prog.done}/${prog.need} vị trí`;
+  const main = el('div', 'cl-main');
+  const top = el('div', 'pt-top');
+  top.append(el('span', 'pt-num', `#${i.num}`), el('span', 'cl-text', i.text));
+  if (i.hidden) {
+    const tag = el('span', 'pt-internal', 'Nội bộ');
+    tag.title = 'Không hiện cho người chơi';
+    top.append(tag);
+  }
+  main.append(top);
+
+  // Tóm tắt khi thu gọn: mỗi vị trí một chấm, cạnh là số vị trí đã xong.
+  const dots = el('div', 'pt-dots');
+  dots.title = PATCH_ROLES.map((r) => `${PATCH_ROLE_LABEL[r]}: ${ROLE_STATE_LABEL[roleState(i, r)]}`).join(' · ');
+  for (const r of PATCH_ROLES) dots.append(el('span', `pt-dot ${roleState(i, r)}`));
+  dots.append(el('span', 'pt-dots-n', `${prog.done}/${prog.need}`));
+  main.append(dots);
+
+  // Chi tiết: tiến độ từng vị trí (bấm để đổi chưa xong → xong → không cần), ghi chú, task gắn kèm.
+  const detail = el('div', 'pt-detail');
+  const roles = el('div', 'pt-roles');
+  for (const r of PATCH_ROLES) {
+    const st = roleState(i, r);
+    const chip = button(`${st === 'done' ? '✓' : st === 'na' ? '–' : '○'} ${PATCH_ROLE_LABEL[r]}`, `pt-role ${st}`, () =>
+      void patchItems(id, [{ id: i.id, roles: { [r]: NEXT_ROLE_STATE[st] } }]),
+    );
+    chip.title = `${PATCH_ROLE_LABEL[r]}: ${ROLE_STATE_LABEL[st]}. Bấm để đổi sang ${ROLE_STATE_LABEL[NEXT_ROLE_STATE[st]]}`;
+    chip.setAttribute('aria-label', `${PATCH_ROLE_LABEL[r]} ${ROLE_STATE_LABEL[st]}`);
+    roles.append(chip);
+  }
+  detail.append(roles);
+  if (i.reason && i.state !== 'done') detail.append(el('div', 'cl-note pt-reason', `Chưa xong: ${i.reason}`));
+  if (i.note) detail.append(el('div', 'cl-note', i.note));
+  const t = i.task ? state.library.tasks[i.task] : undefined;
+  if (t && !t.deleted) {
+    const chip = button(`${taskCode(t)} · ${t.title}`, 'pt-task', () => openTasks(x.project, i.task!));
+    chip.title = `Mở task (${STATUS_LABEL[t.status]})`;
+    detail.append(chip);
+  }
+  main.append(detail);
+
+  const toggle = iconButton('chev', 'icon-btn cl-note-btn pt-toggle', () => {
+    const open = !row.classList.contains('open');
+    if (open === ptOpenAll) ptFlip.delete(i.id);
+    else ptFlip.add(i.id);
+    setItemOpen(row, open);
+    syncFoldAll(id);
+  });
+  toggle.title = 'Mở / thu chi tiết';
+  toggle.setAttribute('aria-label', `Chi tiết: ${i.text}`);
+  const more = iconButton('more', 'icon-btn cl-note-btn', () => patchItemMenu(id, x, all, i, more));
+  more.title = 'Sửa mục';
+  more.setAttribute('aria-label', `Sửa mục: ${i.text}`);
+  row.append(mark, main, toggle, more);
+  setItemOpen(row, ptIsOpen(i.id));
+  return row;
+}
+
+function patchItemMenu(id: string, x: LibraryPatch, all: PatchItem[], i: PatchItem, anchor: HTMLElement) {
+  const same = all.filter((y) => y.section === i.section);
+  const pos = same.findIndex((y) => y.id === i.id);
+  const menu: MenuItem[] = [
+    {
+      label: 'Sửa dòng',
+      run: async () => {
+        const v = prompt('Dòng gửi người chơi', i.text)?.trim();
+        if (v && v !== i.text) await patchItems(id, [{ id: i.id, text: v }]);
+      },
+    },
+    {
+      label: i.note ? 'Sửa ghi chú' : 'Thêm ghi chú',
+      sub: 'nội bộ, không xuất cho người chơi',
+      run: async () => {
+        const v = prompt('Ghi chú nội bộ', i.note ?? '');
+        if (v !== null) await patchItems(id, [{ id: i.id, note: v }]);
+      },
+    },
+    {
+      label: i.group ? `Đổi nhóm con (${i.group})` : 'Đặt nhóm con…',
+      sub: 'vd Clan, Chat; để trống để bỏ',
+      run: async () => {
+        const v = prompt('Nhóm con (để trống để bỏ)', i.group ?? '');
+        if (v !== null && v.trim() !== (i.group ?? '')) await patchItems(id, [{ id: i.id, group: v.trim() }]);
+      },
+    },
+    {
+      label: i.reason ? 'Sửa lý do chưa xong' : 'Lý do chưa xong…',
+      sub: 'in trong ngoặc ở bản gửi UA',
+      run: async () => {
+        const v = prompt('Lý do chưa xong (để trống để bỏ)', i.reason ?? '');
+        if (v !== null && v.trim() !== (i.reason ?? '')) await patchItems(id, [{ id: i.id, reason: v.trim() }]);
+      },
+    },
+    { label: i.task ? 'Đổi task gắn kèm' : 'Gắn task…', run: () => pickPatchTask(id, x, i, anchor) },
+    { label: 'Nhờ Claude sửa mục này…', run: () => quickPatchEdit(id, anchor, i) },
+    {
+      label: 'Hiện cho người chơi',
+      sub: i.hidden ? 'đang chỉ nội bộ' : 'có trong bản người chơi',
+      on: !i.hidden,
+      run: () => void patchItems(id, [{ id: i.id, hidden: !i.hidden }]),
+    },
+    'Tiến độ',
+  ];
+  if (i.state === 'todo') menu.push({ label: 'Xong mọi vị trí', run: () => void patchItems(id, [{ id: i.id, state: 'done' }]) });
+  if (i.state === 'done')
+    menu.push({ label: 'Đánh dấu lại chưa xong', sub: 'bỏ dấu xong của mọi vị trí', run: () => void patchItems(id, [{ id: i.id, state: 'todo' }]) });
+  if (i.state === 'dropped') menu.push({ label: 'Đưa lại vào bản này', run: () => void patchItems(id, [{ id: i.id, state: 'todo' }]) });
+  else menu.push({ label: 'Bỏ khỏi bản này', run: () => void patchItems(id, [{ id: i.id, state: 'dropped' }]) });
+  const move: MenuAction[] = [];
+  if (pos > 0) move.push({ label: 'Lên trên', icon: 'up', run: () => void postLibrary('/api/library/patch-item', { patch: id, move: { id: i.id, dir: -1 } }) });
+  if (pos < same.length - 1) move.push({ label: 'Xuống dưới', icon: 'down', run: () => void postLibrary('/api/library/patch-item', { patch: id, move: { id: i.id, dir: 1 } }) });
+  if (move.length) menu.push({ row: move });
+  menu.push({
+    label: 'Chuyển nhóm',
+    icon: 'move',
+    value: PATCH_SECTION_LABEL[i.section],
+    items: () => PATCH_SECTIONS.map((sec) => ({ label: PATCH_SECTION_LABEL[sec], on: sec === i.section, run: () => void (sec !== i.section && patchItems(id, [{ id: i.id, section: sec }])) })),
+  });
+  menu.push({
+    label: 'Xoá mục',
+    icon: 'trash',
+    danger: true,
+    run: async () => {
+      if (confirm(`Xoá #${i.num} "${i.text}"?`)) await patchItems(id, [{ id: i.id, remove: true }]);
+    },
+  });
+  showMenu(anchor, menu, `#${i.num} ${i.text.length > 40 ? `${i.text.slice(0, 40)}…` : i.text}`);
+}
+
+// Gắn mục với một task của dự án: task cùng phiên bản lên đầu, rồi các task chưa xong.
+function pickPatchTask(id: string, x: LibraryPatch, i: PatchItem, anchor: HTMLElement) {
+  const tasks = liveTasks(x.project)
+    .filter(([, t]) => t.version === x.version || t.status !== 'done')
+    .sort(([, a], [, b]) => Number(b.version === x.version) - Number(a.version === x.version) || b.num - a.num)
+    .slice(0, 40);
+  const set = (task: string) => void postLibrary('/api/library/patch-item', { patch: id, task: { id: i.id, task } });
+  const menu: MenuItem[] = tasks.map(([tid, t]) => ({
+    label: `${taskCode(t)} · ${t.title}`,
+    sub: [STATUS_LABEL[t.status], t.version].filter(Boolean).join(' · '),
+    on: i.task === tid,
+    run: () => set(tid),
+  }));
+  if (i.task) menu.push({ label: 'Bỏ gắn task', danger: true, run: () => set('') });
+  if (!menu.length) menu.push({ label: 'Dự án chưa có task nào', run: () => {} });
+  showMenu(anchor, menu, 'Gắn task');
+}
+
+function renderPatchEditor(page: HTMLElement, p: LibraryProjectDef, id: string) {
+  const x = state.library.patches[id];
+  const d = ptDraft ?? (ptDraft = { text: patchToText(x.items), notes: x.notes });
+  const save = button('Lưu', 'primary-btn', () => void submitPatch(id));
+  const head = tasksHead(`Sửa patch ${x.version}`, p.name, [save]);
+  const body = el('div', 'tasks-body task-form');
+  const grow = (t: HTMLTextAreaElement) => {
+    t.style.height = 'auto';
+    t.style.height = `${Math.min(t.scrollHeight + 2, innerHeight * 0.65)}px`;
+  };
+  const items = Object.assign(document.createElement('textarea'), {
+    value: d.text,
+    className: 'task-input task-body cl-items-input',
+    rows: 14,
+  });
+  items.oninput = () => {
+    d.text = items.value;
+    grow(items);
+  };
+  const notes = Object.assign(document.createElement('textarea'), {
+    value: d.notes,
+    placeholder: 'Ghi chú nội bộ của bản (Markdown): phạm vi, mốc, lưu ý phát hành…',
+    className: 'task-input task-body',
+    rows: 4,
+  });
+  notes.oninput = () => {
+    d.notes = notes.value;
+    grow(notes);
+  };
+  const err = el('p', 'form-error');
+  err.id = 'clError';
+  err.hidden = true;
+  body.append(
+    el(
+      'label',
+      'task-hint',
+      'Dòng "# New Content", "# New Update", "# Main Event", "# Other Events", "# Bug fixed and Changes" mở một nhóm. Mỗi mục một dòng ' +
+        '"- [ ] #3 dòng": giữ số #3 thì giữ tiến độ các vị trí và task gắn kèm, dòng mới không cần số. "[x]" = xong mọi vị trí, ' +
+        '"[ ]" ở mục đang xong = bỏ dấu xong, "[-]" = bỏ khỏi bản này. "(nội bộ)" trước dòng = không hiện cho người chơi. ' +
+        'Ghi chú nội bộ viết sau " // ". Dán thẳng bản patch note cũ cũng được.',
+    ),
+    items,
+    el('label', 'task-hint', 'Ghi chú của bản (không bắt buộc)'),
+    notes,
+    err,
+  );
+  page.replaceChildren(head, body);
+  requestAnimationFrame(() => {
+    grow(items);
+    grow(notes);
+  });
+  if (!isMobile()) items.focus();
+}
+
+async function submitPatch(id: string) {
+  if (!taskView || !ptDraft) return;
+  const x = state.library.patches[id];
+  // Bỏ dòng đầu/cuối của bản dán (VERSION … UPDATE, Thank you for playing!), kể cả bản Markdown.
+  const text = ptDraft.text
+    .split('\n')
+    .filter((l) => !/^\s*(?:#+\s*)?VERSION\s+\S+\s+UPDATE\s*$/i.test(l) && !/^\s*Thank you for playing!?\s*$/i.test(l))
+    .map((l) => (sectionFromLine(l) ? `# ${l.trim()}` : l))
+    .join('\n');
+  const r = await postLibrary<{ id: string; library: Library }>('/api/library/patch', { id, items: textToPatchItems(text, x.items), notes: ptDraft.notes });
+  if (!r || !taskView) return;
+  taskView.editing = false;
+  ptDraft = null;
+  renderTasks();
+}
+
+// Dòng tiêu đề nhóm viết trơn (không có #) trong bản patch note dán vào.
+const sectionFromLine = (l: string) => {
+  const t = l.trim();
+  return !!t && !t.startsWith('#') && !/^[-*•[]/.test(t) && (Object.values(PATCH_SECTION_LABEL) as string[]).some((x) => x.toLowerCase() === t.toLowerCase());
+};
+
+function patchPrompt(id: string, x: LibraryPatch, p: LibraryProjectDef, mode: 'draft' | 'verify') {
+  const tasks = liveTasks(x.project).filter(([, t]) => t.version === x.version);
+  const lines =
+    mode === 'draft'
+      ? [
+          `Soạn patch note cho dự án ${p.name}, phiên bản ${x.version} (mã patch ${id}).`,
+          '',
+          'Nguồn: commit từ tag của phiên bản trước tới HEAD (git tag, git log --no-merges, tiêu đề merge request), thay đổi dữ liệu ' +
+            '(CSV, config) và các task gắn phiên bản này (danh sách dưới). Đọc patch_get trước: mục đã có thì sửa theo id, đừng thêm trùng.',
+          'Chia vào 5 nhóm, nhóm nào không có thì bỏ: content = New Content (nội dung mới), update = New Update (cải thiện, sửa đổi ' +
+            'content cũ, QoL), main_event = Main Event (event chính của phiên bản), other_events = Other Events (event nhỏ chạy định kỳ), ' +
+            'fixes = Bug fixed and Changes.',
+          'Mỗi dòng: tiếng Anh, chỉ chữ, bắt đầu bằng động từ quá khứ (Added, Refreshed, Improved, Optimized, Adjusted, Removed, Fixed), ' +
+            'ngắn, kết thúc bằng dấu chấm. Chỉ ghi thứ người chơi thấy; bỏ việc nội bộ (cheat, test, refactor, công cụ, analytics). ' +
+            'Lỗi nhỏ gộp vào "Fixed various issues." ở cuối nhóm fixes.',
+          'Việc nội bộ đáng để team theo dõi (công tắc remote config, analytics, công cụ cho bản này) ghi được với hidden: true: ' +
+            'có trong bản team, không vào bản người chơi.',
+          `Ghi bằng tool patch_write (patch: ${id}), mỗi dòng một mục, note ghi nguồn (mã commit tiêu biểu) và điều cần xác nhận.`,
+          'Tiến độ theo 5 vị trí trong roles: gd, client, server, visual, qa; mục chỉ xong khi mọi vị trí done hoặc na. Đặt client / ' +
+            'server done khi thấy code đã có trong project; na khi rõ là mục không cần vị trí đó (vd chỉ đổi config server thì client, ' +
+            'visual na). gd, visual, qa để trống cho người xác nhận, trừ khi có bằng chứng rõ (vd asset đã vào project thì visual done).',
+          'Xong thì tóm tắt các mục còn thiếu vị trí nào và điều cần tôi quyết.',
+        ]
+      : [
+          `Verify patch note của dự án ${p.name}, phiên bản ${x.version} (mã patch ${id}).`,
+          '',
+          'Đọc bằng patch_get. Mỗi mục có tiến độ theo 5 vị trí gd, client, server, visual, qa; mục chỉ xong khi mọi vị trí done hoặc na. ' +
+            'Với từng mục chưa xong, kiểm trong project (code, CSV/config, asset, commit) các vị trí kiểm được: client, server, và visual ' +
+            'khi asset đã vào project. Chỉ kiểm, không sửa code khi tôi chưa bảo.',
+          `Đã có thì patch_write (patch: ${id}) đặt roles vị trí đó done, note ghi bằng chứng (commit, tệp:dòng). Rõ là không cần thì na. ` +
+            'Chưa có hoặc mới một phần thì giữ todo, note ghi thiếu gì. gd và qa để người xác nhận, đừng tự đặt done. ' +
+            'Thấy thay đổi người chơi thấy được mà patch chưa ghi thì thêm thành mục mới, note "Claude đề xuất".',
+          'Xong thì tóm tắt: mục nào còn thiếu vị trí nào, mục Claude đề xuất thêm.',
+        ];
+  if (x.notes.trim()) lines.push('', 'Ghi chú của bản:', x.notes.trim());
+  if (tasks.length) {
+    lines.push('', `Task gắn phiên bản ${x.version}:`);
+    for (const [, t] of tasks) lines.push(`- ${taskCode(t)} [${STATUS_LABEL[t.status]}] ${t.title}`);
+  }
+  return lines.join('\n');
+}
+
+// Yêu cầu sửa hay dùng: chọn là mở session với prompt soạn sẵn, người dùng xem lại rồi gửi.
+const PATCH_EDIT_PRESETS: [string, string][] = [
+  ['Viết lại cho gọn', 'Viết lại các dòng cho gọn và đúng quy ước.'],
+  ['Soát chính tả, ngữ pháp', 'Soát chính tả và ngữ pháp tiếng Anh của các dòng.'],
+  ['Gộp mục trùng', 'Gộp các mục trùng hoặc gần giống nhau.'],
+  ['Chuyển mục sai nhóm', 'Chuyển các mục bị đặt sai nhóm sang đúng nhóm.'],
+  ['Xếp lại thứ tự', 'Xếp lại thứ tự trong từng nhóm: mục người chơi quan tâm nhiều lên trên.'],
+];
+const PATCH_ITEM_EDIT_PRESETS: [string, string][] = [
+  ['Viết lại cho gọn', 'Viết lại dòng này cho gọn và đúng quy ước.'],
+  ['Tách thành nhiều mục', 'Tách mục này thành nhiều mục nhỏ hơn.'],
+  ['Chuyển sang nhóm phù hợp', 'Chuyển mục này sang nhóm phù hợp hơn.'],
+];
+
+function quickPatchEdit(id: string, anchor: HTMLElement, item?: PatchItem) {
+  const go = (ask: string) => askClaudePatch(id, anchor, 'edit', item, ask);
+  const presets = item ? PATCH_ITEM_EDIT_PRESETS : PATCH_EDIT_PRESETS;
+  showMenu(
+    anchor,
+    [
+      ...presets.map(([label, ask]) => ({ label, run: () => go(ask) })),
+      { label: 'Tự viết yêu cầu…', sub: 'gõ tiếp trong ô chat', run: () => go('') },
+    ],
+    item ? `Nhờ Claude sửa #${item.num}` : 'Nhờ Claude sửa patch',
+  );
+}
+
+// Prompt sửa patch: ngữ cảnh trước, dòng "Yêu cầu:" cuối cùng để gõ tiếp ngay.
+function patchEditPrompt(id: string, x: LibraryPatch, p: LibraryProjectDef, item: PatchItem | undefined, ask: string) {
+  return [
+    `Sửa patch note của dự án ${p.name}, phiên bản ${x.version} (mã patch ${id})` +
+      (item ? `, mục #${item.num} (id ${item.id}): "${item.text}".` : '.'),
+    '',
+    'Đọc bằng patch_get, ghi bằng patch_write theo id: sửa dòng, ghi chú, nhóm, tiến độ từng vị trí, hidden; thêm hoặc xoá mục ' +
+      'khi yêu cầu cần. Dòng gửi người chơi giữ quy ước: tiếng Anh, bắt đầu bằng động từ quá khứ, ngắn, kết thúc bằng dấu chấm. ' +
+      'Không sửa code. Yêu cầu chưa rõ thì hỏi lại trước khi ghi. Xong thì liệt kê các mục đã đổi (#số: trước → sau).',
+    '',
+    `Yêu cầu: ${ask}`,
+  ].join('\n');
+}
+
+function askClaudePatch(id: string, anchor: HTMLElement, mode: 'draft' | 'verify' | 'edit', item?: PatchItem, ask = '') {
+  const x = state.library.patches[id];
+  const p = state.library.projectDefs[x.project];
+  const heading = mode === 'draft' ? 'Soạn patch note bằng Claude' : mode === 'verify' ? 'Verify patch note bằng Claude' : 'Sửa patch note bằng Claude';
+  pickProjectRoot(x.project, anchor, heading, (root) => {
+    newSessionIn(connByName(root.machine)!, root.path);
     const input = $<HTMLTextAreaElement>('input');
-    input.value = verifyPrompt(id, r, p);
-    autosize();
+    prefillNew(mode === 'edit' ? patchEditPrompt(id, x, p, item, ask) : patchPrompt(id, x, p, mode));
+    // Sửa: con trỏ ở cuối dòng "Yêu cầu:" để gõ tiếp (kể cả trên điện thoại).
+    if (mode === 'edit') {
+      input.focus();
+      input.setSelectionRange(input.value.length, input.value.length);
+      input.scrollTop = input.scrollHeight;
+    }
   });
 }
 
@@ -3865,40 +5465,57 @@ function verifyRun(id: string, anchor: HTMLElement) {
 
 // Chọn giao diện (nhớ trên thiết bị này): kiểu Claude / Retro / Aero, sáng / tối. Chỉ có giao diện; việc hệ thống ở openSystemMenu.
 function openThemeMenu(anchor: HTMLElement) {
-  const p = themePref();
-  showMenu(anchor, [
+  const style = (label: string, v: 'claude' | 'retro' | 'aero'): MenuItem => ({ label, on: themePref().style === v, stay: true, run: () => setThemePref({ style: v }) });
+  const scheme = (label: string, v: 'auto' | 'light' | 'dark') => ({ label, on: themePref().scheme === v, run: () => setThemePref({ scheme: v }) });
+  showMenu(anchor, () => [
+    { label: 'Nền', icon: 'palette', seg: [scheme('Theo máy', 'auto'), scheme('Sáng', 'light'), scheme('Tối', 'dark')] },
     'Kiểu giao diện',
-    { label: 'Claude', on: p.style === 'claude', run: () => setThemePref({ style: 'claude' }) },
-    { label: 'Retro (Windows 95)', on: p.style === 'retro', run: () => setThemePref({ style: 'retro' }) },
-    { label: 'Frutiger Aero (Vista / 7)', on: p.style === 'aero', run: () => setThemePref({ style: 'aero' }) },
-    'Sáng / tối',
-    { label: 'Theo máy', on: p.scheme === 'auto', run: () => setThemePref({ scheme: 'auto' }) },
-    { label: 'Sáng', on: p.scheme === 'light', run: () => setThemePref({ scheme: 'light' }) },
-    { label: 'Tối', on: p.scheme === 'dark', run: () => setThemePref({ scheme: 'dark' }) },
+    style('Claude', 'claude'),
+    style('Retro (Windows 95)', 'retro'),
+    style('Frutiger Aero (Vista / 7)', 'aero'),
   ], 'Giao diện');
 }
 
 // Hệ thống: trình duyệt mở link, thông báo đẩy, khởi động lại agent (chỉ trên máy tính).
 function openSystemMenu(anchor: HTMLElement) {
-  showMenu(anchor, [
-    ...(needsBrowserApp() ? ['Mở link bằng trình duyệt', ...browserItems()] : []),
-    'Thông báo trên thiết bị này',
+  const agents = state.conns.filter((c) => c.base !== null);
+  showMenu(anchor, () => [
     {
-      label: 'Báo khi xong việc / cần duyệt',
-      sub: push.on ? 'đang bật, cả khi đã đóng app' : push.needsInstall ? 'cần mở từ màn hình chính' : push.supported ? 'đang tắt' : 'trình duyệt không hỗ trợ',
-      on: push.on,
-      run: () => void togglePush(),
+      tiles: [
+        { label: 'Trợ lý', title: 'Việc cần làm, bản tin sáng, việc trợ lý tự làm', icon: 'list', run: () => showAssistant() },
+        { label: 'Nhật ký', title: 'Mỗi ngày đã làm gì (cá nhân / công ty)', icon: 'grid', run: () => showWorklog() },
+        { label: 'Thói quen', title: 'Câu hay hỏi lại, việc hay làm tay', icon: 'repeat', run: () => (hideTasks(), hideAssistant(), hideWorklog(), openHabits()) },
+        { label: 'Ghi việc tay', title: 'Vừa làm tay việc gì, mất bao lâu', icon: 'hand', run: () => void quickLogHabit() },
+      ],
     },
-    ...(push.on ? [{ label: 'Gửi thông báo thử', run: () => void testPush().catch((err) => showToast('Không gửi được', (err as Error).message, () => {})) }] : []),
-    'Dọn dẹp',
-    { label: 'Xoá session cũ…', sub: 'không hoạt động quá X ngày, trên mọi máy đang nối', run: () => void cleanOld() },
-    { label: 'Chọn nhiều session', sub: 'xoá hoặc chuyển thư mục cùng lúc', run: () => setSelecting(true) },
+    'Thiết lập',
+    {
+      label: 'Thông báo',
+      icon: 'bell',
+      sub: push.on ? 'khi xong việc / cần duyệt' : push.needsInstall ? 'cần mở từ màn hình chính' : push.supported ? 'đang tắt trên thiết bị này' : 'trình duyệt không hỗ trợ',
+      toggle: push.on,
+      disabled: !push.supported && !push.needsInstall,
+      run: togglePush,
+      extra: push.on ? { label: 'Thử', title: 'Gửi thông báo thử', run: () => testPush().catch((err) => showToast('Không gửi được', (err as Error).message, () => {})) } : undefined,
+    },
+    pauseThresholdItem('claude'),
+    ...(state.conns.some((c) => usageOf(c, 'codex')?.autoPause) ? [pauseThresholdItem('codex')] : []),
+    ...(needsBrowserApp()
+      ? [{ label: 'Mở link bằng', icon: 'globe' as const, options: [...(chosenBrowser() ? [] : [{ value: '', label: 'Chưa chọn' }]), ...IOS_BROWSERS.map((b) => ({ value: b.id as string, label: b.label }))], value: chosenBrowser()?.id ?? '', pick: (v: string) => { const b = IOS_BROWSERS.find((x) => x.id === v); if (b) setBrowser(b.id); } }]
+      : []),
+    'Session và tệp',
+    {
+      tiles: [
+        { label: 'Chọn nhiều', title: 'Xoá hoặc chuyển thư mục nhiều session cùng lúc', icon: 'select', run: () => setSelecting(true) },
+        { label: 'Xoá session cũ', title: 'Không hoạt động quá X ngày, trên mọi máy đang nối', icon: 'trash', run: () => void cleanOld() },
+        { label: 'Sprite & FX', title: 'Mở sprite sheet hoặc GIF trên máy', icon: 'table', run: pickSprite },
+        { label: 'Xem CSV', title: isMobile() ? 'Chọn tệp trên máy, không gửi đi đâu' : 'Hoặc kéo thả tệp vào cửa sổ', icon: 'table', run: pickLocalFile },
+      ],
+    },
     // Chỉ trên máy tính: khởi động lại agent từng máy (kéo code mới trước), thay cho việc mở Task Scheduler.
-    ...(isMobile() ? [] : ['Agent', ...state.conns.filter((c) => c.base !== null).map((c) => ({
-      label: `Khởi động lại agent ${c.machine.name}`,
-      sub: c.ok ? 'kéo code mới rồi chạy lại' : 'đang mất kết nối',
-      run: () => void restartAgent(c),
-    }))]),
+    ...(isMobile() || !agents.length
+      ? []
+      : [{ label: 'Khởi động lại agent', icon: 'power' as const, sub: 'kéo code mới rồi chạy lại', buttons: agents.map((c) => ({ label: c.machine.name, title: `Khởi động lại agent ${c.machine.name}${c.ok ? '' : ' (đang mất kết nối)'}`, run: () => void restartAgent(c) })) }]),
   ], 'Hệ thống');
 }
 
@@ -3945,9 +5562,10 @@ async function togglePush() {
 async function init() {
   setupTheme();
   const res = await fetch('/api/info');
-  const info: { self: MachineInfo; machines: MachineInfo[]; modes: string[] } = await res.json();
+  const info: { self: MachineInfo; machines: MachineInfo[]; modes: string[]; appRoot?: string } = await res.json();
   state.self = info.self;
   state.modes = info.modes;
+  state.appRoot = info.appRoot ?? null;
   // Máy đang phục vụ trang lên đầu; các máy khác gọi qua địa chỉ HTTPS của chúng.
   const ordered = [info.self, ...info.machines.filter((m) => m.computer !== info.self.computer)];
   state.conns = ordered.map((m) => ({
@@ -3965,6 +5583,183 @@ async function init() {
   setupTurnHover($('messages'));
   $('themeBtn').onclick = () => openThemeMenu($('themeBtn'));
   $('sysBtn').onclick = () => openSystemMenu($('sysBtn'));
+  setupHabits(
+    {
+      agents: () =>
+        state.conns
+          .filter((c) => c.ok && c.base !== null)
+          .map((c) => ({ machine: c.machine.name, get: <T>(path: string) => api<T>(c, path), post: <T>(path: string, body: unknown) => api<T>(c, path, { body }) })),
+      post: async <T,>(path: string, body: unknown): Promise<T> => {
+        const self = selfConn();
+        if (!self) throw new Error('Không nối được agent của máy đang mở trang');
+        const r = await api<T & { library?: Library }>(self, path, { body });
+        // Áp ngay bản library trả về (không chờ sự kiện WebSocket) để trang vẽ lại liền.
+        if (r.library) {
+          state.library = r.library;
+          habitsLibraryChanged();
+        }
+        return r;
+      },
+      newQuickAction: (label, text) => openQuickDialog(null, { label, text }),
+      library: () => state.library,
+      selfMachine: () => state.self?.name ?? '',
+      appRoot: () => state.appRoot,
+      el,
+      button,
+      showMenu,
+      askText,
+      showMain,
+      back: () => {
+        hideHabits();
+        if (isMobile()) return goBack();
+        const cur = state.current;
+        if (!cur) return openNewDraft();
+        history.replaceState(history.state, '', cur.id ? `#${cur.conn.machine.name}/${cur.id}` : '#new');
+      },
+      toast: (title, body) => showToast(title, body, () => {}),
+      newSession: (machine, cwd, text) => {
+        hideHabits();
+        newSessionIn(connByName(machine) ?? null, cwd ?? '', !cwd);
+        prefillNew(text);
+      },
+      timeAgo,
+    },
+    $('habitsPage'),
+  );
+
+  setupAssistant(
+    {
+      agents: () =>
+        state.conns
+          .filter((c) => c.ok && c.base !== null)
+          .map((c) => ({ machine: c.machine.name, get: <T>(path: string) => api<T>(c, path), post: <T>(path: string, body: unknown) => api<T>(c, path, { body }) })),
+      post: async <T,>(path: string, body: unknown): Promise<T> => {
+        const self = selfConn();
+        if (!self) throw new Error('Không nối được agent của máy đang mở trang');
+        const r = await api<T & { library?: Library }>(self, path, { body });
+        if (r.library) {
+          state.library = r.library;
+          assistantLibraryChanged();
+          renderAssistantBtn();
+        }
+        return r;
+      },
+      library: () => state.library,
+      el,
+      button,
+      showMenu,
+      askText,
+      showMain,
+      back: () => {
+        hideAssistant();
+        hideWorklog();
+        if (isMobile()) return goBack();
+        const cur = state.current;
+        if (!cur) return openNewDraft();
+        history.replaceState(history.state, '', cur.id ? `#${cur.conn.machine.name}/${cur.id}` : '#new');
+      },
+      toast: (title, body) => showToast(title, body, () => {}),
+      md,
+      openSession: (machine, id) => {
+        const c = connByName(machine);
+        if (!c) return showToast('Không mở được', `Máy ${machine} đang mất kết nối.`, () => {});
+        hideAssistant();
+        hideWorklog();
+        void openSession(c, id);
+      },
+      selfMachine: () => state.self?.name ?? '',
+      startSession: async (machine, cwd, text) => {
+        const c = connByName(machine);
+        if (!c?.ok) throw new Error(`Máy ${machine} đang mất kết nối`);
+        const overLimit = !!c.usage?.autoPause?.hit;
+        if (overLimit && !confirmOverLimit(c)) throw new Error('Đã huỷ: hạn mức 5 giờ đang chạm ngưỡng tự dừng');
+        const { id } = await api<{ id: string }>(c, '/api/sessions', {
+          body: { cwd: cwd ?? '', scratch: cwd ? undefined : true, text, mode: NEW_SESSION_MODE, auto: true, overLimit: overLimit || undefined },
+        });
+        hideAssistant();
+        hideWorklog();
+        await openSession(c, id);
+        return id;
+      },
+      newSession: (machine, cwd, text) => {
+        hideAssistant();
+        hideWorklog();
+        newSessionIn(connByName(machine) ?? null, cwd ?? '', !cwd);
+        prefillNew(text);
+      },
+    },
+    $('assistantPage'),
+  );
+  $('assistantBtn').onclick = () => showAssistant();
+  renderAssistantBtn();
+
+  setupWorklog(
+    {
+      agents: () =>
+        state.conns
+          .filter((c) => c.ok && c.base !== null)
+          .map((c) => ({ machine: c.machine.name, get: <T>(path: string) => api<T>(c, path), post: <T>(path: string, body: unknown) => api<T>(c, path, { body }) })),
+      post: async <T,>(path: string, body: unknown): Promise<T> => {
+        const self = selfConn();
+        if (!self) throw new Error('Không nối được agent của máy đang mở trang');
+        const r = await api<T & { library?: Library }>(self, path, { body });
+        if (r.library) {
+          state.library = r.library;
+          worklogLibraryChanged();
+        }
+        return r;
+      },
+      library: () => state.library,
+      el,
+      button,
+      showMenu,
+      askText,
+      showMain,
+      back: () => {
+        hideWorklog();
+        if (isMobile()) return goBack();
+        const cur = state.current;
+        if (!cur) return openNewDraft();
+        history.replaceState(history.state, '', cur.id ? `#${cur.conn.machine.name}/${cur.id}` : '#new');
+      },
+      toast: (title, body) => showToast(title, body, () => {}),
+      openSession: (machine, id) => {
+        const c = connByName(machine);
+        if (!c) return showToast('Không mở được', `Máy ${machine} đang mất kết nối.`, () => {});
+        hideWorklog();
+        void openSession(c, id);
+      },
+      selfMachine: () => state.self?.name ?? '',
+    },
+    $('worklogPage'),
+  );
+  $('worklogBtn').onclick = () => showWorklog();
+
+  setupQuick(
+    {
+      library: () => state.library,
+      post: async <T,>(path: string, body: unknown): Promise<T> => {
+        const self = selfConn();
+        if (!self) throw new Error('Không nối được agent của máy đang mở trang');
+        const r = await api<T & { library?: Library }>(self, path, { body });
+        if (r.library) state.library = r.library;
+        return r;
+      },
+      currentProject: () => {
+        const cur = state.current;
+        if (!cur) return null;
+        const cwd = cur.id ? (current()?.cwd ?? '') : newCwd;
+        return defOf(cur.conn.machine.name, cwd);
+      },
+      input: () => $<HTMLTextAreaElement>('input'),
+      autosize,
+      send: () => void send(),
+      button,
+      showMenu,
+      toast: (title, body) => showToast(title, body, () => {}),
+    },
+    $('quickBar'),
+  );
 
   $('newBtn').onclick = openNewDraft;
   $('usageCard').onclick = openUsagePanel;
@@ -3997,6 +5792,7 @@ async function init() {
     if (conn && isDraft()) enterDraft(conn);
   });
   $('newCwdBtn').onclick = openCwdPicker;
+  for (const b of document.querySelectorAll<HTMLButtonElement>('#newProvider button')) b.onclick = () => setDraftMode(b.dataset.provider as DraftMode);
   $('addPathBtn').onclick = () => toggleAddPath();
   $('addPathSave').onclick = () => void saveNewPath();
   $('addPathInput').addEventListener('keydown', (e) => {
@@ -4006,7 +5802,7 @@ async function init() {
     }
   });
   $('backBtn').onclick = goBack;
-  setupSideToggle();
+  setupSideToggle(isMobile);
   $('topMoreBtn').onclick = () => openTopMenu($('topMoreBtn'));
   $('input').addEventListener('focus', () => {
     // Bàn phím điện thoại bật lên làm khung chat thấp lại: giữ tin cuối trong tầm nhìn.
@@ -4072,7 +5868,7 @@ void init();
 
 let meta: SessionMeta = {};
 // Lựa chọn model / effort người dùng đặt cho từng session (gửi kèm tin kế tiếp nếu session chưa chạy).
-const choices = new Map<string, { model?: string; effort?: Effort; mode?: string }>();
+const choices = new Map<string, { model?: string; effort?: Effort; mode?: string; auto?: boolean; how?: string }>();
 const modelsByMachine = new Map<string, ModelOption[]>();
 const EFFORT_LABELS: Record<Effort, string> = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max' };
 
@@ -4080,10 +5876,18 @@ const sessionKey = () => (state.current ? `${state.current.conn.machine.name}:${
 
 const defaultEffortByMachine = new Map<string, Effort | undefined>();
 
-async function modelsFor(conn: Conn): Promise<ModelOption[]> {
-  const hit = modelsByMachine.get(conn.machine.name);
+const modelsKey = (conn: Conn, provider = providerOf(conn, state.current?.id ?? '')) => (provider === 'codex' ? `${conn.machine.name}:codex` : conn.machine.name);
+
+async function modelsFor(conn: Conn, provider: Provider = curProvider()): Promise<ModelOption[]> {
+  const key = modelsKey(conn, provider);
+  const hit = modelsByMachine.get(key);
   if (hit) return hit;
   try {
+    if (provider === 'codex') {
+      const { models } = await api<{ models: ModelOption[] }>(conn, '/api/codex', { timeout: 60_000 });
+      if (models.length) modelsByMachine.set(key, models);
+      return models;
+    }
     const r = await api<{ models: ModelOption[]; defaultEffort?: Effort }>(conn, '/api/models');
     modelsByMachine.set(conn.machine.name, r.models);
     defaultEffortByMachine.set(conn.machine.name, r.defaultEffort);
@@ -4113,6 +5917,9 @@ function prettyModel(id?: string): string {
   if (!id) return 'Model';
   const m = /claude-([a-z]+)-(\d+)(?:-(\d+))?/.exec(id);
   if (m) return `${m[1][0].toUpperCase()}${m[1].slice(1)} ${m[2]}${m[3] && m[3].length < 3 ? '.' + m[3] : ''}`;
+  // gpt-6.3-astra → GPT-6.3 Astra
+  const gpt = /^gpt-([\d.]+)-([a-z])([a-z]*)$/.exec(id);
+  if (gpt) return `GPT-${gpt[1]} ${gpt[2].toUpperCase()}${gpt[3]}`;
   const base = id.replace(/\[1m\]$/i, '');
   return base[0].toUpperCase() + base.slice(1) + (/\[1m\]$/i.test(id) ? ' 1M' : '');
 }
@@ -4121,21 +5928,47 @@ function prettyModel(id?: string): string {
 function currentOption(models: ModelOption[]): ModelOption | undefined {
   const choice = choices.get(sessionKey());
   if (choice?.model) return models.find((m) => m.value === choice.model);
+  if (curProvider() === 'codex') return models.find((m) => m.value === meta.model);
   const fam = /claude-([a-z]+)/.exec(meta.model ?? '')?.[1];
   return fam ? models.find((m) => m.value.includes(fam) || m.displayName.toLowerCase().includes(fam)) : undefined;
 }
 
+// Agent vừa tự chọn model cho session này: coi như lựa chọn của session, để tin sau (kể cả khi chạy tiếp) giữ đúng model đó.
+function adoptRoute() {
+  const r = meta.route;
+  if (r?.state !== 'done' || !r.model) return;
+  const ch = choices.get(sessionKey());
+  if (!ch?.model && !ch?.effort) choices.set(sessionKey(), { ...ch, model: r.model, effort: r.effort });
+}
+
+// Giữ một phần tử, chỉ thay khi chữ đổi: renderMessages chạy theo từng đoạn chữ đang viết.
+let routeEl: { text: string; el: HTMLElement } | null = null;
+function routeNote(): HTMLElement | null {
+  const r = meta.route;
+  const conn = state.current?.conn;
+  if (!conn || !state.current?.id || !r || r.state === 'picking') return null;
+  const name = modelsByMachine.get(modelsKey(conn))?.find((m) => m.value === r.model)?.displayName ?? prettyModel(r.model);
+  const text = r.state === 'failed' ? 'Không tự chọn được model, dùng mặc định' : `Tự chọn ${[name, r.effort && EFFORT_LABELS[r.effort]].filter(Boolean).join(' · ')}${r.reason ? `: ${r.reason}` : ''}`;
+  if (routeEl?.text !== text) routeEl = { text, el: Object.assign(document.createElement('div'), { className: 'turn-meta', textContent: text }) };
+  return routeEl.el;
+}
+
 function renderComposerMeta() {
+  renderPauseBar();
   const conn = state.current?.conn;
   const choice = choices.get(sessionKey()) ?? {};
-  const models = conn ? (modelsByMachine.get(conn.machine.name) ?? []) : [];
-  const chosen = choice.model ? models.find((m) => m.value === choice.model) : undefined;
+  const models = conn ? (modelsByMachine.get(modelsKey(conn)) ?? []) : [];
+  const codex = curProvider() === 'codex';
+  const wanted = choice.model ?? (codex ? meta.model : undefined);
+  const chosen = wanted ? models.find((m) => m.value === wanted) : undefined;
   const name = chosen ? (chosen.value === 'default' ? modelLabel(chosen) : chosen.displayName) : prettyModel(meta.model);
-  const effort = choice.effort ?? meta.effort ?? (conn ? defaultEffortByMachine.get(conn.machine.name) : undefined);
+  const effort = choice.effort ?? meta.effort ?? (conn && !codex ? defaultEffortByMachine.get(conn.machine.name) : undefined);
   const mode = choice.mode ?? meta.mode ?? 'default';
   // Chế độ quyền hiện trong nút khi khác "Ask permissions" (mặc định của Claude Code).
-  const modeShort: Record<string, string> = { acceptEdits: 'Accept edits', auto: 'Auto', plan: 'Plan', bypassPermissions: 'Bypass' };
-  $('modelLabel').textContent = [name, effort && EFFORT_LABELS[effort], modeShort[mode]].filter(Boolean).join(' · ');
+  const modeShort: Record<string, string> = { acceptEdits: 'Accept edits', auto: 'Auto', plan: codex ? 'Chỉ đọc' : 'Plan', bypassPermissions: codex ? 'Full access' : 'Bypass' };
+  const picked = isDraft() && choice.auto ? ['Auto model'] : [name, effort && EFFORT_LABELS[effort]];
+  $('modelLabel').textContent = [...picked, modeShort[mode]].filter(Boolean).join(' · ');
+  for (const o of $<HTMLSelectElement>('mode').options) o.textContent = modeLabel(o.value);
   $<HTMLSelectElement>('mode').value = mode;
 
   const ctx = meta.context;
@@ -4153,14 +5986,12 @@ function renderComposerMeta() {
 
 // Danh sách gọn: mỗi dòng model (Opus, Fable, Sonnet, Haiku) chỉ giữ bản mới nhất — Claude Code liệt kê bản mới
 // trước. Bỏ "Default" khi nó trùng một model đã có. Model đang chọn luôn được giữ để thấy dấu ✓.
-let allModels = false;
 function shortModels(models: ModelOption[], keep?: ModelOption): ModelOption[] {
-  const family = (m: ModelOption) => m.displayName.split(/\s+/)[0].toLowerCase();
   const seen = new Set<string>();
   const out = models.filter((m) => {
     if (m.value === 'default') return false;
-    if (seen.has(family(m))) return m === keep;
-    seen.add(family(m));
+    if (seen.has(familyOf(m))) return m === keep;
+    seen.add(familyOf(m));
     return true;
   });
   const def = models.find((m) => m.value === 'default');
@@ -4173,10 +6004,8 @@ async function openModelMenu() {
   if (!cur) return;
   const models = await modelsFor(cur.conn);
   const key = sessionKey();
-  const choice = choices.get(key) ?? {};
-  const opt = currentOption(models);
   const apply = async (patch: { model?: string; effort?: Effort; mode?: string }) => {
-    choices.set(key, { ...choice, ...patch });
+    choices.set(key, { ...choices.get(key), ...patch });
     renderComposerMeta();
     // Session đang chạy: đổi ngay. Chưa chạy: gửi kèm tin kế tiếp.
     if (current()?.live) {
@@ -4188,39 +6017,39 @@ async function openModelMenu() {
       }
     }
   };
-  const curMode = choice.mode ?? meta.mode ?? 'default';
-  const items: MenuItem[] = ['Chế độ quyền'];
-  for (const m of state.modes) items.push({ label: MODE_LABELS[m] ?? m, on: m === curMode, run: () => apply({ mode: m }) });
-  items.push('Model');
-  if (!models.length) items.push({ label: 'Đang lấy danh sách model…', run: () => {} });
-  const shown = allModels ? models : shortModels(models, opt);
-  for (const m of shown)
-    items.push({ label: modelLabel(m), sub: m.description || undefined, on: m === opt, run: () => apply({ model: m.value }) });
-  if (shown.length < models.length)
-    items.push({
-      label: `Model khác (${models.length - shown.length})…`,
-      run: () => {
-        allModels = true;
-        void openModelMenu();
-      },
-    });
-  allModels = false;
-  const efforts = opt?.efforts ?? [];
-  if (efforts.length) {
-    items.push('Effort');
+  let all = false;
+  showMenu($('modelBtn'), () => {
+    const choice = choices.get(key) ?? {};
+    const opt = currentOption(models);
+    const items: MenuItem[] = [
+      { label: 'Quyền', icon: 'shield', options: state.modes.map((m) => ({ value: m, label: modeLabel(m) })), value: choice.mode ?? meta.mode ?? 'default', pick: (mode) => apply({ mode }) },
+    ];
+    if (!cur.id && choice.auto) {
+      items.push('Auto: model và effort tự chọn theo tin đầu');
+      return items;
+    }
+    const efforts = opt?.efforts ?? [];
     const curEffort = choice.effort ?? meta.effort;
-    for (const e of efforts) items.push({ label: EFFORT_LABELS[e], on: e === curEffort, run: () => apply({ effort: e }) });
-  }
-  showMenu($('modelBtn'), items, 'Model và effort');
+    if (efforts.length)
+      items.push({ label: 'Effort', icon: 'gauge', wide: true, seg: efforts.map((e) => ({ label: e === 'xhigh' ? 'X-high' : EFFORT_LABELS[e], title: EFFORT_LABELS[e], on: e === curEffort, run: () => apply({ effort: e }) })) });
+    items.push('Model');
+    if (!models.length) items.push({ label: 'Đang lấy danh sách model…', run: () => {} });
+    const shown = all ? models : shortModels(models, opt);
+    for (const m of shown) items.push({ label: modelLabel(m), sub: m.description || undefined, on: m === opt, stay: true, run: () => apply({ model: m.value }) });
+    if (shown.length < models.length) items.push({ label: `Model khác (${models.length - shown.length})…`, stay: true, run: () => (all = true) });
+    return items;
+  }, 'Model và effort');
 }
 
 // Bảng nổi (máy tính) / tấm trồi từ đáy (điện thoại) với nội dung tuỳ ý.
-function showPanel(anchor: HTMLElement, heading: string, content: HTMLElement) {
+// dropdown: rộng bằng nút, luôn nằm dưới nút (hoặc trên nếu dưới hẹp), không tiêu đề.
+function showPanel(anchor: HTMLElement, heading: string, content: HTMLElement, dropdown = false) {
   closeMenu();
   const sheet = isMobile();
   const m = document.createElement('div');
   m.className = 'menu panel' + (sheet ? ' sheet' : '');
-  m.append(Object.assign(document.createElement('div'), { className: 'menu-title', textContent: heading }), content);
+  if (sheet || !dropdown) m.append(Object.assign(document.createElement('div'), { className: 'menu-title', textContent: heading }));
+  m.append(content);
   if (sheet) {
     const backdrop = Object.assign(document.createElement('div'), { className: 'menu-backdrop' });
     backdrop.onclick = closeMenu;
@@ -4228,10 +6057,29 @@ function showPanel(anchor: HTMLElement, heading: string, content: HTMLElement) {
     m.append(button('Đóng', 'menu-item menu-cancel', closeMenu));
   }
   document.body.append(m);
-  if (!sheet) {
+  if (!sheet && dropdown) {
     const r = anchor.getBoundingClientRect();
-    m.style.left = `${Math.max(8, Math.min(r.right - m.offsetWidth, innerWidth - m.offsetWidth - 8))}px`;
-    m.style.top = `${Math.max(8, r.top - m.offsetHeight - 8)}px`;
+    const below = innerHeight - r.bottom - 12;
+    const above = r.top - 12;
+    const down = below >= 320 || below >= above;
+    Object.assign(m.style, { width: `${r.width}px`, maxWidth: 'none', left: `${r.left}px`, maxHeight: `${Math.min(560, down ? below : above)}px` });
+    if (down) m.style.top = `${r.bottom + 4}px`;
+    else m.style.bottom = `${innerHeight - r.top + 4}px`;
+  } else if (!sheet) {
+    // Nội dung thường tải sau (vd "Đang tải…" rồi mới ra bảng số), nên đặt lại vị trí mỗi khi bảng đổi cỡ:
+    // chỉ đặt một lần lúc còn thấp thì bảng cao lên sẽ tràn xuống dưới mép màn hình.
+    const place = () => {
+      const r = anchor.getBoundingClientRect();
+      const above = r.top - 16; // chỗ trống phía trên nút
+      const below = innerHeight - r.bottom - 16;
+      const up = above >= m.offsetHeight || above >= below;
+      m.style.maxHeight = `${Math.max(120, Math.min(innerHeight * 0.8, up ? above : below))}px`;
+      m.style.left = `${Math.max(8, Math.min(r.right - m.offsetWidth, innerWidth - m.offsetWidth - 8))}px`;
+      m.style.top = `${up ? Math.max(8, r.top - m.offsetHeight - 8) : r.bottom + 8}px`;
+    };
+    place();
+    const ro = new ResizeObserver(() => (m.isConnected ? place() : ro.disconnect()));
+    ro.observe(m);
   }
   menuEl = m;
 }
@@ -4246,17 +6094,195 @@ async function openContextPanel() {
   box.textContent = 'Đang tải…';
   showPanel($('ctxBtn'), 'Context', box);
   let ctx: ContextInfo | undefined;
+  let cost: CostInfo | undefined;
   try {
-    ctx = (await api<{ context?: ContextInfo }>(cur.conn, `/api/sessions/${cur.id}/context`)).context;
+    ({ context: ctx, cost } = await api<{ context?: ContextInfo; cost?: CostInfo }>(cur.conn, `/api/sessions/${cur.id}/context`));
   } catch (err) {
     box.textContent = (err as Error).message;
     return;
   }
   box.replaceChildren();
-  if (!ctx) {
+  if (!ctx && !cost) {
     box.textContent = 'Chưa có số liệu context cho session này.';
     return;
   }
+  if (ctx) renderContext(box, ctx);
+  if (cost) renderCost(box, cost);
+}
+
+// ---------- MCP server của session (như /mcp của Claude Code): xem trạng thái, kết nối lại, tắt / bật ----------
+
+const MCP_STATUS: Record<string, string> = {
+  connected: 'đã kết nối',
+  failed: 'lỗi',
+  'needs-auth': 'cần đăng nhập',
+  pending: 'đang kết nối',
+  disabled: 'đã tắt',
+};
+const MCP_ORDER: Record<string, number> = { failed: 0, 'needs-auth': 1, pending: 2, connected: 3, disabled: 4 };
+
+async function openMcpPanel(anchor: HTMLElement = $('modelBtn')) {
+  const cur = state.current;
+  if (!cur) return;
+  const conn = cur.conn;
+  const id = cur.id;
+  const where = id ? `session=${encodeURIComponent(id)}` : `cwd=${encodeURIComponent(newCwd)}`;
+  const box = document.createElement('div');
+  box.className = 'mcp-panel';
+  const note = Object.assign(document.createElement('p'), { className: 'ctx-note', textContent: 'Đang hỏi Claude Code… (có thể mất 10–20 giây)' });
+  const list = document.createElement('div');
+  list.className = 'mcp-list';
+  const refresh = button('Làm mới', 'mcp-refresh', () => void load());
+  box.append(note, list, refresh);
+  showPanel(anchor, 'MCP server', box);
+  // Đang có thao tác thì khoá mọi nút, tránh bấm chồng.
+  let busy = false;
+
+  const show = (r: McpListResponse) => {
+    note.textContent = r.live
+      ? `Session đang chạy trên máy ${conn.machine.name}.`
+      : 'Session chưa chạy: đây là trạng thái thử ở cùng thư mục. MCP tự kết nối khi gửi tin; tắt / bật thì Claude Code nhớ cho thư mục này.';
+    const servers = [...r.servers].sort((a, b) => (MCP_ORDER[a.status] ?? 9) - (MCP_ORDER[b.status] ?? 9) || a.name.localeCompare(b.name));
+    list.replaceChildren(...servers.map((sv) => mcpRow(sv, r.live)));
+    if (!servers.length) list.append(Object.assign(document.createElement('p'), { className: 'ctx-note', textContent: 'Không có MCP server nào.' }));
+  };
+
+  const mcpRow = (sv: McpServerInfo, isLive: boolean) => {
+    const row = document.createElement('div');
+    row.className = `mcp-row mcp-${sv.status}`;
+    const main = document.createElement('div');
+    main.className = 'mcp-main';
+    const name = document.createElement('div');
+    name.className = 'mcp-name';
+    name.append(
+      Object.assign(document.createElement('span'), { className: 'mcp-dot', ariaHidden: 'true' }),
+      Object.assign(document.createElement('b'), { textContent: sv.name }),
+      Object.assign(document.createElement('span'), { className: 'mcp-status', textContent: MCP_STATUS[sv.status] ?? sv.status }),
+    );
+    const sub = [sv.scope, sv.status === 'connected' ? `${sv.tools} tool` : '', sv.version ? `v${sv.version}` : ''].filter(Boolean).join(' · ');
+    main.append(name);
+    if (sub) main.append(Object.assign(document.createElement('div'), { className: 'mcp-sub', textContent: sub, title: sv.target ?? '' }));
+    if (sv.error) main.append(Object.assign(document.createElement('div'), { className: 'mcp-err', textContent: sv.error }));
+    // Đăng nhập (OAuth) phải làm trên máy hoặc trên claude.ai, ClaudeMon không làm thay được.
+    if (sv.status === 'needs-auth')
+      main.append(
+        Object.assign(document.createElement('div'), {
+          className: 'mcp-hint',
+          textContent:
+            sv.scope === 'claudeai'
+              ? 'Đăng nhập lại ở claude.ai → Settings → Connectors, rồi bấm Làm mới hoặc mở session mới.'
+              : `Đăng nhập bằng lệnh /mcp trong Claude Code ở máy ${conn.machine.name}.`,
+        }),
+      );
+    const err = Object.assign(document.createElement('div'), { className: 'mcp-err', hidden: true });
+    main.append(err);
+    row.append(main);
+    // Server của chính ClaudeMon (sdk) do agent gắn vào, không kết nối lại hay tắt được.
+    if (sv.scope !== 'sdk') {
+      const acts = document.createElement('div');
+      acts.className = 'mcp-acts';
+      const act = (label: string, action: 'reconnect' | 'enable' | 'disable') =>
+        button(label, 'mcp-btn', async () => {
+          if (busy) return;
+          busy = true;
+          box.classList.add('busy');
+          err.hidden = true;
+          row.classList.add('working');
+          try {
+            show(await api<McpListResponse>(conn, '/api/mcp', { body: { session: id || undefined, cwd: id ? undefined : newCwd, name: sv.name, action }, timeout: 60_000 }));
+          } catch (e) {
+            err.textContent = (e as Error).message;
+            err.hidden = false;
+          } finally {
+            busy = false;
+            box.classList.remove('busy');
+            row.classList.remove('working');
+          }
+        });
+      if (isLive && sv.status !== 'disabled' && sv.status !== 'needs-auth') acts.append(act('Kết nối lại', 'reconnect'));
+      acts.append(sv.status === 'disabled' ? act('Bật', 'enable') : act('Tắt', 'disable'));
+      row.append(acts);
+    }
+    return row;
+  };
+
+  const load = async () => {
+    if (busy) return;
+    busy = true;
+    box.classList.add('busy');
+    try {
+      show(await api<McpListResponse>(conn, `/api/mcp?${where}`, { timeout: 60_000 }));
+    } catch (e) {
+      note.textContent = (e as Error).message;
+    } finally {
+      busy = false;
+      box.classList.remove('busy');
+    }
+  };
+  await load();
+}
+
+// $1,30 · dưới 1 cent thì ghi kiểu $0,004.
+const usd = (n: number) =>
+  '$' + n.toLocaleString('vi-VN', n >= 1 ? { minimumFractionDigits: 2, maximumFractionDigits: 2 } : { maximumSignificantDigits: 2 });
+
+// Token cả session (kể cả subagent) quy ra giá API của Anthropic hoặc OpenAI: số tiền sẽ trả nếu chạy bằng API key thay cho gói.
+function renderCost(box: HTMLElement, c: CostInfo) {
+  const sec = document.createElement('div');
+  sec.className = 'cost-panel';
+  sec.append(
+    Object.assign(document.createElement('div'), { className: 'ctx-total cost-total', textContent: `Quy ra giá API: ${usd(c.usd)}` }),
+    Object.assign(document.createElement('p'), {
+      className: 'ctx-note',
+      textContent:
+        `${fmt(c.turns)} lượt trả lời` +
+        (c.subagentUsd > 0 ? `, trong đó subagent ${usd(c.subagentUsd)}` : '') +
+        '. Số tiền nếu trả theo bảng giá API, không phải tiền gói đăng ký.',
+    }),
+  );
+  const rows: [string, number, number | undefined][] = [
+    ['Output', c.usdByKind.output, c.tokens.output],
+    ['Đọc cache', c.usdByKind.cacheRead, c.tokens.cacheRead],
+    ['Ghi cache', c.usdByKind.cacheWrite, c.tokens.cacheWrite],
+    ['Input', c.usdByKind.input, c.tokens.input],
+  ];
+  if (c.webSearches) rows.push([`Web search (${fmt(c.webSearches)} lần)`, c.usdByKind.webSearch, undefined]);
+  for (const [name, money, tokens] of rows) {
+    if (!money && !tokens) continue;
+    const row = document.createElement('div');
+    row.className = 'ctx-row';
+    const pct = c.usd ? Math.round((money / c.usd) * 100) : 0;
+    row.append(
+      Object.assign(document.createElement('span'), { className: 'ctx-name', textContent: name }),
+      Object.assign(document.createElement('span'), {
+        className: 'ctx-num',
+        textContent: (tokens !== undefined ? `${fmt(tokens)} token · ` : '') + usd(money),
+      }),
+      Object.assign(document.createElement('span'), { className: 'ctx-mini', style: `--w:${pct}%` }),
+    );
+    sec.append(row);
+  }
+  if (c.models.length > 1)
+    for (const m of c.models) {
+      const row = document.createElement('div');
+      row.className = 'ctx-row';
+      row.append(
+        Object.assign(document.createElement('span'), { className: 'ctx-name', textContent: prettyModel(m.model) }),
+        Object.assign(document.createElement('span'), { className: 'ctx-num', textContent: `${fmt(m.turns)} lượt · ${usd(m.usd)}` }),
+      );
+      sec.append(row);
+    }
+  if (c.unpriced.length)
+    sec.append(
+      Object.assign(document.createElement('p'), {
+        className: 'ctx-note',
+        textContent: `Chưa có giá cho ${c.unpriced.join(', ')} nên chưa tính vào tổng.`,
+      }),
+    );
+  box.append(sec);
+}
+
+function renderContext(box: HTMLElement, ctx: ContextInfo) {
   const head = document.createElement('div');
   head.className = 'ctx-total';
   head.textContent = `${fmt(ctx.used)} / ${fmt(ctx.max)} token · ${ctx.percent}%`;
@@ -4330,17 +6356,23 @@ async function prepareImage(f: File): Promise<{ blob: Blob; type: string } | nul
 }
 
 async function addFiles(list: Iterable<File>) {
+  // Đọc tệp mất một lúc: người dùng chuyển session giữa chừng thì tệp vẫn vào tin của session lúc chọn.
+  const key = composerKey;
+  const put = (f: PendingFile) => {
+    if (key === composerKey) pendingFiles.push(f);
+    else draftFiles.set(key, [...(draftFiles.get(key) ?? []), f]);
+  };
   for (const f of list) {
     try {
       if (f.type.startsWith('image/')) {
         const img = await prepareImage(f);
         if (img) {
-          pendingFiles.push({ id: crypto.randomUUID(), name: f.name || 'anh.png', type: img.type, data: await blobToBase64(img.blob), preview: URL.createObjectURL(img.blob) });
+          put({ id: crypto.randomUUID(), name: f.name || 'anh.png', type: img.type, data: await blobToBase64(img.blob), preview: URL.createObjectURL(img.blob) });
           continue;
         }
       }
       if (f.size > 30 * 1024 * 1024) throw new Error(`${f.name} lớn quá 30 MB`);
-      pendingFiles.push({ id: crypto.randomUUID(), name: f.name || 'tep', type: f.type || 'application/octet-stream', data: await blobToBase64(f) });
+      put({ id: crypto.randomUUID(), name: f.name || 'tep', type: f.type || 'application/octet-stream', data: await blobToBase64(f) });
     } catch (err) {
       alert((err as Error).message);
     }
@@ -4348,10 +6380,89 @@ async function addFiles(list: Iterable<File>) {
   renderTray();
 }
 
-function clearPendingFiles() {
-  for (const f of pendingFiles) if (f.preview) URL.revokeObjectURL(f.preview);
-  pendingFiles = [];
-  renderTray();
+// ---------- Xem tệp trên thiết bị (kéo thả hoặc chọn), không gửi đi đâu ----------
+
+const fileSize = (n: number) => (n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
+
+function pickSprite() {
+  const picker = document.createElement('input');
+  picker.type = 'file';
+  picker.accept = 'image/png,image/webp,image/jpeg,image/gif';
+  picker.onchange = () => {
+    const file = picker.files?.[0];
+    if (file) openSpriteReview(file, file.name);
+  };
+  picker.click();
+}
+
+function openSpriteReview(source: string | File, name: string, path?: string) {
+  const key = composerKey;
+  void reviewSprite(source, name, state.current ? async (note, files) => {
+    if (!key || key !== composerKey || !state.current) throw Error('Hãy mở lại phiên chat ban đầu.');
+    const input = $<HTMLTextAreaElement>('input');
+    input.value = [input.value, path, note].filter(Boolean).join('\n');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await addFiles(files);
+    if (composerKey === key) requestAnimationFrame(() => input.focus());
+  } : undefined);
+}
+
+function previewLocalFiles(list: File[], from: HTMLElement | null = null) {
+  const csv = list.filter((f) => isCsvName(f.name));
+  if (!csv.length) {
+    if (list.length) showToast('Chưa xem được loại tệp này', 'Hiện chỉ xem được CSV / TSV. Muốn gửi cho Claude thì thả vào ô nhắn tin.', () => {});
+    return;
+  }
+  const f = csv[0];
+  openCsvViewer({
+    file: f,
+    name: f.name,
+    path: `Tệp trên thiết bị này · ${fileSize(f.size)} · không gửi đi đâu`,
+    onAttach: state.current ? () => void addFiles([f]).then(() => $('input').focus()) : undefined,
+  }, from);
+  if (csv.length > 1) showToast(`Đang xem ${f.name}`, `Thả từng tệp một để xem ${csv.length - 1} tệp còn lại.`, () => {});
+}
+
+function pickLocalFile() {
+  const input = Object.assign(document.createElement('input'), { type: 'file', accept: '.csv,.tsv,text/csv,text/tab-separated-values' });
+  input.onchange = () => previewLocalFiles([...(input.files ?? [])]);
+  input.click();
+}
+
+// Thả tệp ở bất kỳ đâu trong cửa sổ (trừ ô nhắn tin và chỗ có xử lý riêng như mô tả task) để xem.
+// Khi đang kéo tệp qua cửa sổ, hiện một dòng gợi ý ở trên cùng.
+function setupDropPreview() {
+  const hint = Object.assign(document.createElement('div'), { className: 'drop-hint', hidden: true });
+  hint.setAttribute('aria-hidden', 'true');
+  document.body.append(hint);
+  let depth = 0;
+  const show = (on: boolean) => {
+    hint.hidden = !on;
+    if (on) hint.textContent = state.current ? 'Thả tệp CSV để xem · thả vào ô nhắn tin để gửi cho Claude' : 'Thả tệp CSV để xem';
+  };
+  const hasFiles = (e: DragEvent) => !!e.dataTransfer?.types.includes('Files');
+  window.addEventListener('dragenter', (e) => {
+    if (!hasFiles(e)) return;
+    depth++;
+    show(true);
+  });
+  window.addEventListener('dragleave', (e) => {
+    if (!hasFiles(e)) return;
+    depth = Math.max(0, depth - 1);
+    if (!depth) show(false);
+  });
+  window.addEventListener('dragover', (e) => {
+    if (!hasFiles(e) || e.defaultPrevented) return;
+    e.preventDefault(); // cho phép thả, không để trình duyệt mở tệp thay trang
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+  });
+  window.addEventListener('drop', (e) => {
+    depth = 0;
+    show(false);
+    if (!hasFiles(e) || e.defaultPrevented) return;
+    e.preventDefault();
+    previewLocalFiles([...(e.dataTransfer?.files ?? [])]);
+  });
 }
 
 function renderTray() {
@@ -4548,22 +6659,26 @@ function setupComposerExtras() {
       void addFiles(files);
     }
   });
-  // Kéo thả tệp vào khung chat (máy tính).
+  // Kéo thả tệp (máy tính). Ô nhắn tin: luôn đính kèm cho Claude. Khung chat: tệp CSV thì mở xem, tệp khác đính kèm.
+  // Chỗ khác trong cửa sổ (cột trái, chưa mở session): tệp CSV mở xem, tệp khác bỏ qua. Xử lý ở setupDropPreview.
   for (const id of ['chat', 'composerBox']) {
     const el = $(id);
     el.addEventListener('dragover', (e) => {
       if (!state.current || !e.dataTransfer?.types.includes('Files')) return;
       e.preventDefault();
-      $('composerBox').classList.add('drop');
+      $('composerBox').classList.toggle('drop', id === 'composerBox');
     });
     el.addEventListener('dragleave', () => $('composerBox').classList.remove('drop'));
     el.addEventListener('drop', (e) => {
       $('composerBox').classList.remove('drop');
       if (!state.current || !e.dataTransfer?.files.length) return;
+      const files = [...e.dataTransfer.files];
+      if (id === 'chat' && files.some((f) => isCsvName(f.name))) return; // để setupDropPreview mở xem
       e.preventDefault();
-      void addFiles([...e.dataTransfer.files]);
+      void addFiles(files);
     });
   }
+  setupDropPreview();
   const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
   $('micBtn').hidden = !SR;
   $('micBtn').onclick = toggleVoice;
@@ -4674,17 +6789,18 @@ function openExternal(href: string, anchor?: HTMLElement) {
 // ---------- Lệnh slash: gõ "/" ở đầu tin thì sổ danh sách lệnh của session ----------
 
 const commandsBySession = new Map<string, SlashCommandInfo[]>();
+const MCP_COMMAND: SlashCommandInfo = { name: 'mcp', description: 'Xem MCP server của session, kết nối lại, tắt / bật', builtin: true };
 let slashItems: SlashCommandInfo[] = [];
 let slashSel = 0;
 
 // Session mới (id rỗng): lấy lệnh theo thư mục đã chọn.
-const commandsKey = (conn: Conn, id: string) => `${conn.machine.name}:${id || 'cwd:' + newCwd}`;
+const commandsKey = (conn: Conn, id: string) => `${conn.machine.name}:${id || `${draftProvider(conn)}:cwd:${newCwd}`}`;
 
 async function commandsFor(conn: Conn, id: string): Promise<SlashCommandInfo[]> {
   const key = commandsKey(conn, id);
   const hit = commandsBySession.get(key);
   if (hit) return hit;
-  const q = id ? `session=${encodeURIComponent(id)}` : `cwd=${encodeURIComponent(newCwd)}`;
+  const q = id ? `session=${encodeURIComponent(id)}` : `cwd=${encodeURIComponent(newCwd)}&provider=${draftProvider(conn)}`;
   const r = await api<{ commands: SlashCommandInfo[] }>(conn, `/api/commands?${q}`);
   commandsBySession.set(key, r.commands);
   return r.commands;
@@ -4720,7 +6836,8 @@ async function updateSlash() {
     }
     if (slashQuery() === null) return hideSlash();
   }
-  const all = commandsBySession.get(key) ?? [];
+  // /mcp của Claude Code chỉ chạy trong terminal; ở đây mở bảng MCP của ClaudeMon.
+  const all = [...(curProvider() === 'claude' ? [MCP_COMMAND] : []), ...(commandsBySession.get(key) ?? []).filter((c) => c.name !== 'mcp')];
   const hit = (c: SlashCommandInfo) => [c.name, ...(c.aliases ?? [])].map((n) => n.toLowerCase());
   // Khớp đầu tên lên trước, rồi khớp giữa tên / mô tả. Cùng mức khớp: lệnh của bạn và dự án,
   // rồi lệnh có sẵn của Claude Code, cuối cùng là skill của plugin (tên dạng "plugin:skill").
@@ -4779,6 +6896,7 @@ function chooseSlash(c: SlashCommandInfo) {
 function setupSlash() {
   const t = $<HTMLTextAreaElement>('input');
   t.addEventListener('input', () => void updateSlash());
+  t.addEventListener('input', renderShellHint);
   t.addEventListener('click', () => void updateSlash());
   t.addEventListener('blur', () => setTimeout(hideSlash, 150));
   // Bắt phím trước bộ xử lý Enter-để-gửi.

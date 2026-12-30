@@ -47,6 +47,8 @@ export class PushHub {
   private peers = new Map<string, WebSocket>();
   // Yêu cầu duyệt đã báo (agent phát lại yêu cầu đang chờ mỗi khi nối lại WebSocket).
   private asked = new Set<string>();
+  // Thông báo trợ lý đã đẩy (theo tag), để không đẩy lại khi nối lại.
+  private notified = new Set<string>();
 
   constructor(
     private keysFile: string,
@@ -113,6 +115,14 @@ export class PushHub {
       if (!local) this.peerSessions.set(machine, e.sessions);
       return;
     }
+    if (e.type === 'notice') {
+      // Thông báo của trợ lý (bản tin, nhắc việc): máy trợ lý phát, mọi agent có thiết bị đăng ký đều chuyển tiếp.
+      if (!this.subs.size || this.notified.has(e.tag)) return;
+      this.notified.add(e.tag);
+      if (this.notified.size > 200) this.notified.delete(this.notified.values().next().value!);
+      await this.send({ title: e.title, body: e.body, tag: e.tag, url: e.url });
+      return;
+    }
     if (!this.subs.size || (e.type !== 'result' && e.type !== 'permission')) return;
     if (e.type === 'permission') {
       if (this.asked.has(e.ask.requestId)) return;
@@ -134,7 +144,7 @@ export class PushHub {
     } else {
       const tool = e.ask.toolName;
       const what =
-        tool === 'AskUserQuestion' ? 'Claude đang hỏi' : tool === 'ExitPlanMode' ? 'Cần duyệt kế hoạch' : `Cần duyệt: ${tool.replace(/^mcp__.+?__/, '')}`;
+        tool === 'AskUserQuestion' ? `${list.find((s) => s.id === sessionId)?.provider === 'codex' ? 'ChatGPT' : 'Claude'} đang hỏi` : tool === 'ExitPlanMode' ? 'Cần duyệt kế hoạch' : `Cần duyệt: ${tool.replace(/^mcp__.+?__/, '')}`;
       p = { ...base, title: `${what} · ${title}`, body: `Máy ${machine}${e.ask.title ? ' · ' + e.ask.title : ''}` };
     }
     await this.send(p);

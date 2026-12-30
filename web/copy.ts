@@ -68,7 +68,7 @@ export function enhanceCode(html: string): string {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'code-copy';
-    btn.textContent = 'Copy';
+    btn.textContent = 'Chép';
     btn.title = 'Chép khối code';
     pre.replaceWith(box);
     box.append(btn, pre);
@@ -106,7 +106,7 @@ function flash(btn: HTMLElement, ok: boolean) {
       if (isMsg) {
         btn.innerHTML = COPY_ICON;
         btn.setAttribute('aria-label', 'Chép cả tin');
-      } else btn.textContent = 'Copy';
+      } else btn.textContent = 'Chép';
     }, DONE_MS),
   );
 }

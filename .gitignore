@@ -5,3 +5,8 @@ library.cache.json
 wakeup.state.json
 push.keys.json
 push.subs.json
+wakeup.codex.state.json
+autopause.state.json
+autopause.codex.state.json
+habits.state.json
+discord.json

@@ -1,0 +1,95 @@
+<!doctype html><html lang="vi"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Tài liệu · ClaudeMon</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font:15px/1.5 system-ui;background:var(--bg);color:var(--fg);--bg:#f5f6fa;--fg:#18233b;--paper:white;--edge:#dce1ec;--muted:#596782;--accent:#4153ce}
+@media(prefers-color-scheme:dark){body{--bg:#10131d;--fg:#ecf1fc;--paper:#191f2c;--edge:#353e52;--muted:#adb9ce;--accent:#9eaaff}}
+[hidden]{display:none!important}main{margin:auto;max-width:1060px;padding:32px 4%}header,footer,nav{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header,footer{justify-content:space-between}h1{font-size:30px;margin:18px 0}h2{font-size:19px;line-height:1.35;margin:14px 0}
+button,a,input{font:inherit;color:inherit}button,input,.btn{padding:8px 12px;border:1px solid var(--edge);border-radius:10px;background:var(--paper);min-height:40px}
+a{text-decoration:none;color:var(--accent)}button,a{cursor:pointer}button:hover,.btn:hover{border-color:var(--accent)}.primary{background:#4555cf;color:white;border-color:transparent}
+small,p{color:var(--muted)}#search{width:100%;margin-bottom:18px}#list{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(310px,100%),1fr));gap:16px}
+article,dialog{padding:20px;border:1px solid var(--edge);background:var(--paper);color:inherit;border-radius:16px;overflow-wrap:anywhere}
+article{display:flex;flex-direction:column}article footer{margin-top:auto;padding-top:18px}article span{font-size:13px;color:var(--accent);margin-right:10px}
+dialog{color:var(--fg);width:min(94%,460px)}dialog::backdrop{background:#080d2099}label{display:block;margin:14px 0}label input{display:block;width:100%}
+#reader{height:100dvh;display:flex;flex-direction:column}#reader nav{padding:10px;background:var(--paper)}#title{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:80px}
+iframe{width:100%;flex:1;border:none;background:white}#status{position:fixed;bottom:12px;left:50%;transform:translateX(-50%);background:#273350;color:white;padding:10px 16px;border-radius:12px}
+@media(max-width:600px){main{padding-top:14px}#title{order:4;flex-basis:100%}#reader nav{gap:6px}button,.btn{padding:7px 10px}}
+</style>
+<main id="home"><header><a href="/">← ClaudeMon</a><small>Kho riêng · HTML</small></header>
+<header><h1>Tài liệu</h1><button class="primary" id="add">＋ Thêm HTML</button></header>
+<input type="search" id="search" placeholder="Tìm tiêu đề hoặc thẻ…" aria-label="Tìm tài liệu">
+<div id="list"></div><p id="empty" hidden>Không có kết quả phù hợp.</p></main>
+<div id="reader" hidden><nav><a href="/documents">← Tài liệu</a><b id="title"></b><button id="copy">Sao chép link</button><a class="btn" id="download">Tải HTML</a></nav>
+<iframe title="Nội dung tài liệu" sandbox="allow-scripts allow-downloads allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer"></iframe></div>
+<dialog><form><h2>Thêm tài liệu</h2><label>Tiêu đề<input name="title" maxlength="160" required></label>
+<label>Thẻ<input name="tags" maxlength="240" placeholder="Game, VFX, Thiết kế"></label>
+<label>File HTML độc lập · tối đa 25 MB<input name="file" type="file" accept=".html,.htm"></label>
+<p>Hãy nhúng ảnh và mã vào file. Tài liệu được đồng bộ qua kho Git riêng của ClaudeMon. Gỡ khỏi danh sách vẫn giữ lịch sử Git.</p>
+<footer><button type="button" id="cancel">Hủy</button><button class="primary">Lưu tài liệu</button></footer></form></dialog>
+<div id="status" role="status" hidden></div>
+<script>
+const $=s=>document.querySelector(s), form=$('form'), modal=$('dialog'), input=form.elements;
+let items=[],revision=0,timer,download;
+const norm=s=>s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replaceAll('đ','d');
+function notice(s){clearTimeout(timer);$('#status').hidden=false;$('#status').textContent=s;timer=setTimeout(()=>$('#status').hidden=true,4000)}
+function el(tag,text,props={}){return Object.assign(document.createElement(tag),{textContent:text},props)}
+function edit(doc){
+  form.reset();form.dataset.id=doc?.id||'';input.title.value=doc?.title||'';input.tags.value=doc?.tags||'';
+  input.file.required=!doc;modal.querySelector('h2').textContent=doc?'Sửa · bỏ trống file để giữ nội dung':'Thêm tài liệu';modal.showModal()
+}
+async function save(data){
+  const r=await fetch('/api/documents',{method:'POST',body:data});
+  if(!r.ok)throw Error((await r.json()).error);
+  await load()
+}
+function render(){
+  const list=$('#list');list.replaceChildren();
+  for(const doc of items){
+    if(!norm(doc.title+' '+doc.tags).includes(norm($('#search').value.trim())))continue;
+    const card=el('article',''),url='#'+doc.id,head=el('h2',''),foot=el('footer','');
+    head.append(el('a',doc.title,{href:url}));
+    card.append(el('small','Cập nhật '+new Date(doc.updatedAt).toLocaleDateString('vi-VN')),head);
+    const tags=el('div','');for(const tag of doc.tags.split(',').map(t=>t.trim()).filter(Boolean))tags.append(el('span','#'+tag));
+    foot.append(el('a','Mở tài liệu →',{href:url}));
+    {
+      const actions=el('nav','');
+      actions.append(el('button','Sửa',{onclick:()=>edit(doc)}),el('button','Gỡ',{onclick:async()=>{
+        if(!confirm('Gỡ khỏi kho tài liệu? '+doc.title))return;
+        const data=new FormData();data.set('id',doc.id);data.set('remove','1');
+        try{await save(data)}catch(e){notice(e.message)}
+      }}));foot.append(actions)
+    }
+    card.append(tags,foot);list.append(card)
+  }
+  $('#empty').hidden=!!list.children.length
+}
+async function route(){
+  const seq=++revision,id=location.hash.slice(1),doc=items.find(x=>x.id===id);
+  $('iframe').removeAttribute('srcdoc');if(download)URL.revokeObjectURL(download);
+  $('#home').hidden=false;$('#reader').hidden=true;document.title='Tài liệu · ClaudeMon';
+  if(!doc){if(id)notice('Không tìm thấy tài liệu. Hãy kiểm tra đồng bộ.');return}
+  try{
+    const res=await fetch('/api/documents/'+encodeURIComponent(id));
+    if(!res.ok)throw Error((await res.json()).error);
+    const html=await res.text();if(seq!==revision)return;
+    $('#home').hidden=true;$('#reader').hidden=false;$('#title').textContent=doc.title;document.title=doc.title+' · ClaudeMon';
+    download=URL.createObjectURL(new Blob([html],{type:'application/octet-stream'}));
+    $('#download').href=download;$('#download').download=id+'.html';
+    $('iframe').srcdoc=`<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: blob:; media-src data: blob:; font-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">`+html
+  }catch(e){notice(e.message)}
+}
+async function load(){
+  const r=await fetch('/api/documents');if(!r.ok)throw Error('Không thể đọc kho tài liệu');
+  items=await r.json();render();await route()
+}
+$('#copy').onclick=async()=>{try{await navigator.clipboard.writeText(location.href);notice('Đã sao chép link')}catch{prompt('Link tài liệu',location.href)}};
+$('#search').oninput=render;$('#add').onclick=()=>edit();$('#cancel').onclick=()=>modal.close();
+input.file.onchange=()=>{if(!input.title.value)input.title.value=input.file.files[0]?.name.replace(/\.html?$/i,'')||''};
+form.onsubmit=async e=>{
+  e.preventDefault();const btn=form.querySelector('.primary');btn.disabled=true;
+  const data=new FormData(form);if(form.dataset.id)data.set('id',form.dataset.id);
+  try{await save(data);modal.close();$('#search').value='';render();notice('Đã lưu tài liệu')}catch(e){alert(e.message)}finally{btn.disabled=false}
+};
+window.onhashchange=route;load().catch(e=>notice(e.message))
+</script></html>
